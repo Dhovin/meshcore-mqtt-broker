@@ -872,4 +872,103 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('allows direct and peer-forwarded meshcore/client/* publishes when ALLOWED_REGIONS restricts observer IATAs', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-region-'));
+    const portA = await getFreePort();
+    const portB = await getFreePort();
+
+    const peerKeyA = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const peerKeyB = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const jwtDriver = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const unapprovedObserver = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const role5Key = 'e7'.repeat(32);
+
+    const procs: ChildProcess[] = [];
+    const clients: MqttWsClient[] = [];
+
+    try {
+      const b = await spawnBroker('RegB', portB, 'regb.local', tempDir, {
+        ALLOWED_REGIONS: 'DFW',
+        ENABLE_CLIENT_TOPICS: 'true',
+        PEER_FORWARD_CLIENT_TOPICS: 'true',
+        PEER_PRIVATE_KEY: peerKeyB.privateKeyHex,
+        AUTHORIZED_PEERS: peerKeyA.publicKeyHex,
+      });
+      const a = await spawnBroker('RegA', portA, 'rega.local', tempDir, {
+        ALLOWED_REGIONS: 'DFW',
+        ENABLE_CLIENT_TOPICS: 'true',
+        PEER_FORWARD_CLIENT_TOPICS: 'true',
+        SUBSCRIBER_4: 'coredrive:cdpass123:5:10',
+        PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
+        PEER_1: `ws://127.0.0.1:${portB}|regb.local`,
+      });
+      procs.push(b.proc, a.proc);
+
+      const subA = await connectMqttWsClient(`ws://127.0.0.1:${portA}`, 'sub_rega', 'viewer', 'viewerpass123');
+      const subB = await connectMqttWsClient(`ws://127.0.0.1:${portB}`, 'sub_regb', 'viewer', 'viewerpass123');
+      clients.push(subA, subB);
+      await subA.subscribe('meshcore/#');
+      await subB.subscribe('meshcore/#');
+      await waitForCondition(() => a.logs().includes('Connected to peer'));
+
+      // 1. Role 5 and JWT client/* publishes succeed locally on RegA and forward to RegB despite ALLOWED_REGIONS=DFW
+      const role5Client = await connectMqttWsClient(`ws://127.0.0.1:${portA}`, role5Key, 'coredrive', 'cdpass123');
+      const driverJwt = await createPeerJwt(jwtDriver, 'rega.local', 3600);
+      const jwtClient = await connectMqttWsClient(
+        `ws://127.0.0.1:${portA}`,
+        `drv_${jwtDriver.publicKeyHex.slice(0, 8)}`,
+        `v1_${jwtDriver.publicKeyHex}`,
+        driverJwt
+      );
+      clients.push(role5Client, jwtClient);
+
+      await role5Client.publish(
+        `meshcore/client/${role5Key}/packets`,
+        JSON.stringify({ origin_id: role5Key, raw: 'AABB1122', gps: { lat: 32.77, lon: -96.79 } }),
+        { qos: 1 }
+      );
+      await jwtClient.publish(
+        `meshcore/client/${jwtDriver.publicKeyHex}/packets`,
+        JSON.stringify({ origin_id: jwtDriver.publicKeyHex, raw: 'CCDD3344', gps: { lat: 32.78, lon: -96.8 } }),
+        { qos: 1 }
+      );
+
+      const lowerJwtKey = jwtDriver.publicKeyHex.toLowerCase();
+      await waitForCondition(() =>
+        subA.received.some((m) => m.topic === `meshcore/client/${role5Key}/packets`) &&
+        subA.received.some((m) => m.topic === `meshcore/client/${lowerJwtKey}/packets`) &&
+        subB.received.some((m) => m.topic === `meshcore/client/${role5Key}/packets`) &&
+        subB.received.some((m) => m.topic === `meshcore/client/${lowerJwtKey}/packets`)
+      );
+
+      // 2. Observer publish to unapproved IATA (SEA) is still blocked when ALLOWED_REGIONS=DFW
+      const badObsJwt = await createPeerJwt(unapprovedObserver, 'rega.local', 3600);
+      const badObsClient = await connectMqttWsClient(
+        `ws://127.0.0.1:${portA}`,
+        `obs_${unapprovedObserver.publicKeyHex.slice(0, 8)}`,
+        `v1_${unapprovedObserver.publicKeyHex}`,
+        badObsJwt
+      );
+      clients.push(badObsClient);
+
+      await badObsClient.publish(
+        `meshcore/SEA/${unapprovedObserver.publicKeyHex}/packets`,
+        JSON.stringify({ origin_id: unapprovedObserver.publicKeyHex, raw: 'EEFF5566' }),
+        { qos: 0 }
+      );
+      await badObsClient.waitForClose(3000);
+      assert.strictEqual(
+        subA.received.filter((m) => m.topic.startsWith('meshcore/SEA/')).length,
+        0
+      );
+    } finally {
+      for (const c of clients) c.close();
+      for (const p of procs) {
+        p.kill();
+        await new Promise((r) => p.once('exit', r));
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

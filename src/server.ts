@@ -6,7 +6,7 @@ import { Duplex } from 'stream';
 import { readFileSync } from 'fs';
 import { dirname } from 'path';
 import { createHash } from 'crypto';
-import { verifyAuthToken } from '@michaelhart/meshcore-decoder';
+import { verifyAuthToken, decodeAuthTokenPayload } from '@michaelhart/meshcore-decoder';
 import { getAirportInfo } from 'airport-utils';
 import { RateLimiter } from './rate-limiter.js';
 import { getClientIP } from './ip-utils.js';
@@ -24,14 +24,15 @@ import {
   validateClientTopic,
   validateClientPayload,
 } from './client-topic.js';
+import { ObserverRegionBlocklist, isRegionAllowed } from './region-filter.js';
 
 // Read broker version from package.json
-let brokerVersion = '1.1.0';
+let brokerVersion = '1.1.1';
 try {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8'));
   if (pkg.version) brokerVersion = pkg.version;
 } catch {
-  // Fallback to 1.1.0 if package.json cannot be read
+  // Fallback to 1.1.1 if package.json cannot be read
 }
 
 // Load and validate configuration
@@ -48,6 +49,8 @@ const ENABLE_TCP = mqttConfig.enableTcp;
 const HOST = mqttConfig.host;
 const EXPECTED_AUDIENCE = mqttConfig.expectedAudience;
 const HTTP_REDIRECT_URL = mqttConfig.httpRedirectUrl;
+const ALLOWED_REGIONS = mqttConfig.allowedRegions;
+const LWT_GRACE_MS = mqttConfig.lwtGraceMs;
 
 // Always initialize the broker's Ed25519 peer identity on startup (persisted in /data/peer-identity.json)
 // so its public key is immediately visible in the startup banner and $SYS telemetry.
@@ -207,6 +210,9 @@ const clientRateLimiter = new ClientRateLimiter(
   clientTopicConfig.rateLimitPerSec
 );
 
+// 1-minute temporary blocklist for Observers publishing unapproved IATA codes
+const observerRegionBlocklist = new ObserverRegionBlocklist(60000);
+
 // Abuse detection
 const abuseDetector = new AbuseDetector(abuseConfig);
 
@@ -215,6 +221,8 @@ const sysMetrics = new SysMetricsCollector({
   aedes,
   rateLimiter,
   abuseDetector,
+  observerRegionBlocklist,
+  allowedRegions: ALLOWED_REGIONS,
   subscriberAccounts: subscriberAccountsMeta,
   brokerVersion,
   brokerPublicKey: peerIdentity?.publicKeyHex,
@@ -250,6 +258,178 @@ function dropPacketSilently(packet: any, callback: (err?: Error | null) => void)
   packet.topic = '$drop';
   packet.retain = false;
   callback(null);
+}
+
+// Suppress a client's LWT before closing it. Aedes only deletes the persisted will on close
+// while client.will is still set, so clearing the field alone would leave it in persistence.
+function suppressWill(client: any): void {
+  if (client.will) {
+    (aedes as any).persistence.delWill({ id: client.id, brokerId: aedes.id }, () => {});
+  }
+  client.will = null;
+  client._will = null;
+}
+
+// Clear a displaced same-key publisher's in-memory will at exact registration time (after storeWill
+// has already persisted the replacement client's will, and only when the replacement is not closed).
+// Do NOT call persistence.delWill here, or it would erase the replacement client's newly persisted will.
+const originalRegisterClient = (aedes as any).registerClient.bind(aedes);
+(aedes as any).registerClient = (client: any) => {
+  if (
+    client &&
+    !client.closed &&
+    client.clientType === ClientType.PUBLISHER &&
+    client.publicKey
+  ) {
+    const existingClient = (aedes as any).clients?.[client.id];
+    if (
+      existingClient &&
+      existingClient !== client &&
+      existingClient.clientType === ClientType.PUBLISHER &&
+      existingClient.publicKey === client.publicKey
+    ) {
+      if (isDebug) {
+        console.log(
+          `${getClientLogPrefix(client)} [LWT] Suppressing will on displaced session takeover (clientId: ${client.id})`
+        );
+      }
+      existingClient.will = null;
+      existingClient._will = null;
+    }
+  }
+  return originalRegisterClient(client);
+};
+
+// Track active Publisher clients per uppercase publicKey (for LWT reconnect suppression)
+const activePublishersByKey = new Map<string, Set<any>>();
+
+interface PendingPublisherWill {
+  timer: NodeJS.Timeout;
+  topic: string;
+  qos: 0 | 1;
+  message: any;
+  payloadBuf: Buffer;
+  client: any;
+  scheduledAt: number;
+}
+const pendingPublisherWills = new Map<string, PendingPublisherWill>();
+
+// Track last seen status timestamp per origin_id to prevent race conditions (bounded to 10,000 origins)
+const lastStatusTimestamps = new Map<string, number>();
+const MAX_STATUS_ORIGINS = 10_000;
+const MAX_FUTURE_STATUS_SKEW_MS = 60_000;
+const MAX_TOPIC_LENGTH = 256;
+const ZONELESS_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+
+function formatTopicForLog(topic: string): string {
+  return topic.length > 128 ? `${topic.slice(0, 128)}... (${topic.length}B)` : topic;
+}
+
+function recordLastStatusTimestamp(originId: string, effectiveTimestamp: number): void {
+  if (!originId || !effectiveTimestamp || isNaN(effectiveTimestamp)) return;
+  const existing = lastStatusTimestamps.get(originId) || 0;
+  if (effectiveTimestamp <= existing) return;
+  if (!lastStatusTimestamps.has(originId) && lastStatusTimestamps.size >= MAX_STATUS_ORIGINS) {
+    const oldestKey = lastStatusTimestamps.keys().next().value;
+    if (oldestKey) lastStatusTimestamps.delete(oldestKey);
+  }
+  lastStatusTimestamps.set(originId, effectiveTimestamp);
+}
+
+function parseStatusTimestampMs(rawTs: unknown, nowMs: number = Date.now()): number {
+  if (typeof rawTs === 'number') {
+    return Number.isFinite(rawTs) ? rawTs : 0;
+  }
+  if (typeof rawTs !== 'string') {
+    return 0;
+  }
+  const trimmed = rawTs.trim();
+  if (!trimmed) {
+    return 0;
+  }
+  if (ZONELESS_ISO_RE.test(trimmed)) {
+    const utcMs = Date.parse(`${trimmed}Z`);
+    if (isNaN(utcMs)) return 0;
+    const diffMs = utcMs - nowMs;
+    // Infer non-UTC localtime_r offsets (e.g., OffbandMesh TZ=Asia/Tokyo +9h or PST -8h):
+    // Only adjust offsets >= 1h (|quarters| >= 4) within IANA range [-12h, +14h]
+    // whose residual from a 15-minute timezone boundary is within MAX_FUTURE_STATUS_SKEW_MS.
+    const offsetQuarters = Math.round(diffMs / FIFTEEN_MINUTES_MS);
+    if (
+      Math.abs(offsetQuarters) >= 4 &&
+      offsetQuarters >= -48 &&
+      offsetQuarters <= 56 &&
+      Math.abs(diffMs - offsetQuarters * FIFTEEN_MINUTES_MS) <= MAX_FUTURE_STATUS_SKEW_MS
+    ) {
+      return utcMs - offsetQuarters * FIFTEEN_MINUTES_MS;
+    }
+    return utcMs;
+  }
+  const parsed = new Date(trimmed).getTime();
+  return isNaN(parsed) ? 0 : parsed;
+}
+
+function refreshLwtPayloadIfStale(
+  message: any,
+  originKey: string,
+  originalPayload: Buffer,
+  client: any
+): Buffer | null {
+  const globalLastTs = lastStatusTimestamps.get(originKey) || 0;
+  const ownLastTs = (client as any)?.lastOwnStatusTs || 0;
+  const now = Date.now();
+  const rawWillTs =
+    message && typeof message === 'object' && message.timestamp !== undefined
+      ? parseStatusTimestampMs(message.timestamp, now)
+      : 0;
+  const clampedWillTs = rawWillTs > 0 ? Math.min(rawWillTs, now + MAX_FUTURE_STATUS_SKEW_MS) : 0;
+  const effectiveOwnTs = Math.max(ownLastTs, clampedWillTs);
+
+  // If a newer status arrived from another session or peered broker, drop this stale will
+  if (globalLastTs > effectiveOwnTs) {
+    return null;
+  }
+
+  // Advance CONNECT-time LWT only up to this dying session's own last status timestamp
+  if (ownLastTs > 0 && rawWillTs > 0 && rawWillTs < ownLastTs) {
+    const updatedMessage = { ...message, timestamp: new Date(ownLastTs).toISOString() };
+    const updatedBuf = Buffer.from(JSON.stringify(updatedMessage), 'utf-8');
+    parsedPayloadCache.set(updatedBuf, updatedMessage);
+    return updatedBuf;
+  }
+  return originalPayload;
+}
+
+function denyAndClosePublisher(
+  client: any,
+  packet: any,
+  isWillPacket: boolean,
+  logPrefix: string,
+  reasonTag: string,
+  disconnectReason: string,
+  errMessage: string,
+  callback: (err?: Error | null) => void,
+  blockIata?: string
+): void {
+  const safeTopic = formatTopicForLog(packet.topic);
+  if (isWillPacket) {
+    console.log(`${logPrefix} [AUTHZ] ✗ Will denied -> ${safeTopic} (${reasonTag})`);
+    sysMetrics.recordUnauthorizedPublish();
+    callback(new Error(errMessage));
+    return;
+  }
+  console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${safeTopic} (${reasonTag})`);
+  console.log(`${logPrefix} [DISCONNECT] Closing client - ${disconnectReason}`);
+  if (blockIata && client.publicKey) {
+    observerRegionBlocklist.block(client.publicKey.toUpperCase(), blockIata);
+  }
+  suppressWill(client);
+  packet.topic = '$drop';
+  packet.retain = false;
+  sysMetrics.recordUnauthorizedPublish();
+  callback(new Error(errMessage));
+  client.close();
 }
 
 // Inbound peer rate limiting (token bucket per authenticated peer identity)
@@ -475,11 +655,34 @@ function getClientLogPrefix(client: any): string {
   return `[C:${client.id}]`;
 }
 
-// Clear any pending LWT before forcefully closing a client on ACL violation
+// Clear any pending LWT (in-memory and persisted) before forcefully closing a client on ACL violation
 function closeUnauthorizedClient(client: any): void {
-  (client as any).will = null;
-  (client as any)._will = null;
+  suppressWill(client);
   client.close();
+}
+
+function denyAndCloseClientTopic(
+  client: any,
+  packet: any,
+  isWillPacket: boolean,
+  logPrefix: string,
+  reasonTag: string,
+  errMessage: string,
+  callback: (err?: Error | null) => void
+): void {
+  const safeTopic = formatTopicForLog(packet.topic);
+  if (isWillPacket) {
+    console.log(`${logPrefix} [AUTHZ] ✗ Client will denied -> ${safeTopic} (${reasonTag})`);
+    sysMetrics.recordUnauthorizedPublish();
+    callback(new Error(errMessage));
+    return;
+  }
+  console.log(`${logPrefix} [AUTHZ] ✗ Client publish denied -> ${safeTopic} (${reasonTag})`);
+  packet.topic = '$drop';
+  packet.retain = false;
+  sysMetrics.recordUnauthorizedPublish();
+  closeUnauthorizedClient(client);
+  callback(new Error(errMessage));
 }
 
 // Shared authorization & validation handler for `meshcore/client/{PUBLIC_KEY}/{subtopic}`
@@ -487,31 +690,42 @@ function closeUnauthorizedClient(client: any): void {
 function authorizeClientTopicPublish(
   client: any,
   packet: any,
+  isWillPacket: boolean,
   authenticatedPubkey: string,
   logPrefix: string,
   callback: (err?: Error | null) => void
 ): void {
   if (!clientTopicConfig.enabled) {
-    console.log(`${logPrefix} [AUTHZ] ✗ Client publish denied -> ${packet.topic} (client topics disabled)`);
-    sysMetrics.recordUnauthorizedPublish();
-    closeUnauthorizedClient(client);
-    callback(new Error('Client topics are disabled on this broker'));
+    denyAndCloseClientTopic(
+      client,
+      packet,
+      isWillPacket,
+      logPrefix,
+      'client topics disabled',
+      'Client topics are disabled on this broker',
+      callback
+    );
     return;
   }
 
   const lowerAuthPubkey = (authenticatedPubkey || '').toLowerCase();
   if (clientTopicConfig.allowedPubkeys && !clientTopicConfig.allowedPubkeys.has(lowerAuthPubkey)) {
-    console.log(`${logPrefix} [AUTHZ] ✗ Client publish denied -> ${packet.topic} (pubkey not in CLIENT_ALLOWED_PUBKEYS)`);
-    sysMetrics.recordUnauthorizedPublish();
-    closeUnauthorizedClient(client);
-    callback(new Error('Client public key is not authorized'));
+    denyAndCloseClientTopic(
+      client,
+      packet,
+      isWillPacket,
+      logPrefix,
+      'pubkey not in CLIENT_ALLOWED_PUBKEYS',
+      'Client public key is not authorized',
+      callback
+    );
     return;
   }
 
   // Client telemetry is time-series observations; never retain (including LWT)
   if (packet.retain) {
     if (isDebug) {
-      console.log(`${logPrefix} [AUTHZ] Stripping retain flag from client message -> ${packet.topic}`);
+      console.log(`${logPrefix} [AUTHZ] Stripping retain flag from client message -> ${formatTopicForLog(packet.topic)}`);
     }
     packet.retain = false;
   }
@@ -520,17 +734,22 @@ function authorizeClientTopicPublish(
   if (!topicRes.valid) {
     if (topicRes.action === 'drop_silently') {
       if (isDebug) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Client publish dropped -> ${packet.topic} (${topicRes.error})`);
+        console.log(`${logPrefix} [AUTHZ] ✗ Client publish dropped -> ${formatTopicForLog(packet.topic)} (${topicRes.error})`);
       }
       sysMetrics.recordUnauthorizedPublish();
       dropPacketSilently(packet, callback);
       return;
     }
 
-    console.log(`${logPrefix} [AUTHZ] ✗ Client publish denied -> ${packet.topic} (${topicRes.error})`);
-    sysMetrics.recordUnauthorizedPublish();
-    closeUnauthorizedClient(client);
-    callback(new Error(topicRes.error || 'Invalid client topic'));
+    denyAndCloseClientTopic(
+      client,
+      packet,
+      isWillPacket,
+      logPrefix,
+      topicRes.error || 'Invalid client topic',
+      topicRes.error || 'Invalid client topic',
+      callback
+    );
     return;
   }
 
@@ -800,7 +1019,26 @@ aedes.authenticate = async (client, username, password, callback) => {
     const tokenPayload = await verifyAuthToken(passwordStr, publicKey);
 
     if (!tokenPayload) {
-      console.log(`${logPrefix} [AUTH] ✗ Invalid token signature for public key: ${publicKey.substring(0, 8)}...`);
+      const unverifiedPayload = decodeAuthTokenPayload(passwordStr);
+      const shortKey = publicKey.substring(0, 8);
+      if (!unverifiedPayload) {
+        console.log(`${logPrefix} [AUTH] ✗ Malformed auth token for public key: ${shortKey}...`);
+      } else if (
+        typeof unverifiedPayload.publicKey === 'string' &&
+        unverifiedPayload.publicKey.toUpperCase() !== publicKey
+      ) {
+        console.log(`${logPrefix} [AUTH] ✗ Token public key mismatch for ${shortKey}...`);
+      } else if (
+        typeof unverifiedPayload.exp === 'number' &&
+        Math.floor(Date.now() / 1000) > unverifiedPayload.exp
+      ) {
+        const expiredAgoSec = Math.floor(Date.now() / 1000) - unverifiedPayload.exp;
+        console.log(
+          `${logPrefix} [AUTH] ✗ Expired auth token for public key: ${shortKey}... (expired ${expiredAgoSec}s ago, exp: ${new Date(unverifiedPayload.exp * 1000).toISOString()})`
+        );
+      } else {
+        console.log(`${logPrefix} [AUTH] ✗ Invalid token signature for public key: ${shortKey}...`);
+      }
       sysMetrics.recordAuthFailure();
       callback(null, false);
       return;
@@ -833,6 +1071,20 @@ aedes.authenticate = async (client, username, password, callback) => {
       callback(null, true);
       return;
     }
+
+    // Reject reconnection attempts from authenticated Observers on the 1-minute unapproved-IATA blocklist
+    const blockStatus = observerRegionBlocklist.checkBlock(publicKey);
+    if (blockStatus.blocked) {
+      console.log(
+        `[O:${shortKey}] [AUTH] ✗ Connection rejected - Observer temporarily blocked for unapproved IATA "${blockStatus.unapprovedIata}" (${blockStatus.remainingSeconds}s remaining)`
+      );
+      if (stream) {
+        stream.regionBlocked = true;
+      }
+      sysMetrics.recordAuthFailure();
+      callback(null, false);
+      return;
+    }
     
     console.log(`[O:${shortKey}] [AUTH] ✓ Publisher authenticated${tokenPayload.aud ? ` [aud: ${tokenPayload.aud}]` : ''}`);
     // Store the public key and client type with the client for later use
@@ -845,7 +1097,7 @@ aedes.authenticate = async (client, username, password, callback) => {
       stream.authenticated = true;
       stream.client = client;
     }
-    
+
     // Initialize abuse detection tracking
     const clientIP = stream?.clientIP;
     abuseDetector.initializeClient(publicKey, `v1_${publicKey}`, clientIP);
@@ -863,6 +1115,7 @@ aedes.authenticate = async (client, username, password, callback) => {
 // loop always finishes resetting parser state before Aedes invokes client._nextBatch(),
 // even when zero subscribers are connected.
 aedes.authorizePublish = (client, packet, rawCallback) => {
+  const isWillPacket = Boolean(client && (client as any).will && packet === (client as any).will);
   const callback = (err?: Error | null) => {
     process.nextTick(rawCallback, err ?? null);
   };
@@ -877,17 +1130,66 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
 
   // Enforce maximum packet payload size to prevent event loop freezes and memory exhaustion
   if (packet.payload && packet.payload.length > mqttConfig.maxPacketBytes) {
-    console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (payload size ${packet.payload.length}B exceeds limit ${mqttConfig.maxPacketBytes}B)`);
+    console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${formatTopicForLog(packet.topic)} (payload size ${packet.payload.length}B exceeds limit ${mqttConfig.maxPacketBytes}B)`);
     sysMetrics.recordUnauthorizedPublish();
     callback(new Error(`Payload size exceeds maximum allowed size of ${mqttConfig.maxPacketBytes} bytes`));
     return;
   }
+
+  // Enforce maximum topic length before parsing segments or storing/logging topic strings
+  if (packet.topic && packet.topic.length > MAX_TOPIC_LENGTH) {
+    const safeTopic = formatTopicForLog(packet.topic);
+    if (clientType === ClientType.PEER) {
+      if (isDebug) {
+        console.log(`${logPrefix} [AUTHZ] ✗ Peer publish dropped -> ${safeTopic} (topic length ${packet.topic.length}B exceeds limit ${MAX_TOPIC_LENGTH}B)`);
+      }
+      sysMetrics.recordUnauthorizedPublish();
+      sysMetrics.recordInboundPeerInvalid(client);
+      dropPacketSilently(packet, callback);
+      return;
+    }
+    if (clientType === ClientType.PUBLISHER) {
+      denyAndClosePublisher(
+        client,
+        packet,
+        isWillPacket,
+        logPrefix,
+        `topic length ${packet.topic.length}B exceeds limit ${MAX_TOPIC_LENGTH}B`,
+        `Topic exceeds maximum length (${MAX_TOPIC_LENGTH}B)`,
+        `Topic exceeds maximum allowed length of ${MAX_TOPIC_LENGTH} bytes`,
+        callback,
+        'INVALID'
+      );
+      return;
+    }
+    if (clientType === ClientType.CLIENT_PUBLISHER) {
+      denyAndCloseClientTopic(
+        client,
+        packet,
+        isWillPacket,
+        logPrefix,
+        `topic length ${packet.topic.length}B exceeds limit ${MAX_TOPIC_LENGTH}B`,
+        `Topic exceeds maximum allowed length of ${MAX_TOPIC_LENGTH} bytes`,
+        callback
+      );
+      return;
+    }
+    console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${safeTopic} (topic length ${packet.topic.length}B exceeds limit ${MAX_TOPIC_LENGTH}B)`);
+    sysMetrics.recordUnauthorizedPublish();
+    callback(new Error(`Topic exceeds maximum allowed length of ${MAX_TOPIC_LENGTH} bytes`));
+    return;
+  }
   
-  // Important: Strip retain flag from /status messages to prevent stale data on ingestor restart
-  // LWT (offline) messages are also STATUS messages and should NOT be retained
-  if (packet.topic.endsWith('/status') && packet.retain) {
+  // Strip retain flag from all publisher and peer telemetry subtopics so snapshots never
+  // linger in Aedes persistence while keeping Admin (role 1) deletes and bridge state intact
+  if (
+    packet.retain &&
+    (clientType === ClientType.PUBLISHER ||
+      clientType === ClientType.PEER ||
+      clientType === ClientType.CLIENT_PUBLISHER)
+  ) {
     if (isDebug) {
-      console.log(`${logPrefix} [AUTHZ] Stripping retain flag from STATUS message -> ${packet.topic}`);
+      console.log(`${logPrefix} [AUTHZ] Stripping retain flag -> ${packet.topic}`);
     }
     packet.retain = false;
   }
@@ -948,6 +1250,7 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
     authorizeClientTopicPublish(
       client,
       packet,
+      isWillPacket,
       (client as any).clientPubkey || (client as any).publicKey || '',
       logPrefix,
       callback
@@ -969,10 +1272,15 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
       return;
     }
 
-    const validation = validatePeerPacket(packet.topic, packet.payload, isValidIATACode, {
-      allowClientTopics: clientTopicConfig.enabled && clientTopicConfig.peerForwardEnabled,
-      maxRawPacketBytes: abuseConfig.maxPacketSize,
-    });
+    const validation = validatePeerPacket(
+      packet.topic,
+      packet.payload,
+      (code) => Boolean(ALLOWED_REGIONS?.has(code)) || isValidIATACode(code),
+      {
+        allowClientTopics: clientTopicConfig.enabled && clientTopicConfig.peerForwardEnabled,
+        maxRawPacketBytes: abuseConfig.maxPacketSize,
+      }
+    );
     if (!validation.valid) {
       if (isDebug) {
         console.log(`${logPrefix} [AUTHZ] ✗ Peer publish dropped -> ${packet.topic} (${validation.error})`);
@@ -983,16 +1291,16 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
       return;
     }
 
-    const locationCode = validation.normalizedLocation!;
     packet.topic = validation.normalizedTopic!;
     const subtopic = validation.subtopic!;
-    const payloadBuf = ensureBuffer(packet.payload);
 
+    // Handle peer-forwarded meshcore/client/* before ALLOWED_REGIONS check (client topics have no IATA)
     if (validation.isClientTopic) {
       if (packet.retain) {
         packet.retain = false;
       }
 
+      const payloadBuf = ensureBuffer(packet.payload);
       const dedup = checkCrossPathDuplicate(packet.topic, `client:${subtopic}`, payloadBuf, client.id, true);
       if (dedup.duplicate) {
         if (isDebug) {
@@ -1017,6 +1325,35 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
       callback(null);
       return;
     }
+
+    const locationCode = validation.normalizedLocation!;
+
+    // Enforce ALLOWED_REGIONS for inbound Peer traffic:
+    // Selectively drop unapproved IATA packets without disconnecting the Peer link.
+    if (!isRegionAllowed(locationCode, ALLOWED_REGIONS)) {
+      if (isDebug) {
+        console.log(
+          `${logPrefix} [REGION_FILTER] Dropped peer packet for unapproved region "${locationCode}" -> ${packet.topic}`
+        );
+      }
+      sysMetrics.recordInboundPeerRegionFiltered(client);
+      dropPacketSilently(packet, callback);
+      return;
+    }
+
+    if (validation.enrichedPayload) {
+      if (validation.enrichedPayload.length > mqttConfig.maxPacketBytes) {
+        if (isDebug) {
+          console.log(`${logPrefix} [AUTHZ] ✗ Peer publish dropped -> ${packet.topic} (enriched payload exceeds limit ${mqttConfig.maxPacketBytes}B)`);
+        }
+        sysMetrics.recordUnauthorizedPublish();
+        sysMetrics.recordInboundPeerInvalid(client);
+        dropPacketSilently(packet, callback);
+        return;
+      }
+      packet.payload = validation.enrichedPayload;
+    }
+    const payloadBuf = ensureBuffer(packet.payload);
 
     // Deduplicate cross-path packets (e.g., dual-connected observers or multi-hop topologies)
     const dedup = checkCrossPathDuplicate(packet.topic, subtopic, payloadBuf, client.id, true);
@@ -1057,6 +1394,17 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
           return;
         }
       }
+
+      // Advance lastStatusTimestamps immediately on authorized peer /status publishes so even
+      // a broker with 0 local subscribers detects failover to another broker before firing stale LWTs
+      if (subtopic === 'status' && validation.parsedMessage.timestamp !== undefined) {
+        const peerStatusNow = Date.now();
+        const peerRawTs = parseStatusTimestampMs(validation.parsedMessage.timestamp, peerStatusNow);
+        if (peerRawTs > 0) {
+          const peerEffectiveTs = Math.min(peerRawTs, peerStatusNow + MAX_FUTURE_STATUS_SKEW_MS);
+          recordLastStatusTimestamp(originKey, peerEffectiveTs);
+        }
+      }
     }
 
     sysMetrics.recordInboundPeerPublish(client, subtopic, payloadBuf.length);
@@ -1082,6 +1430,7 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
       authorizeClientTopicPublish(
         client,
         packet,
+        isWillPacket,
         (client as any).publicKey || '',
         logPrefix,
         callback
@@ -1104,11 +1453,17 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
     
     // Reject XXX explicitly (default placeholder value)
     if (locationCode === 'XXX') {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (XXX not valid, configure actual IATA)`);
-      console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid location code: XXX`);
-      sysMetrics.recordUnauthorizedPublish();
-      callback(new Error('XXX is a placeholder - please configure your actual IATA location code'));
-      client.close();
+      denyAndClosePublisher(
+        client,
+        packet,
+        isWillPacket,
+        logPrefix,
+        'XXX not valid, configure actual IATA',
+        'Invalid location code: XXX',
+        'XXX is a placeholder - please configure your actual IATA location code',
+        callback,
+        'XXX'
+      );
       return;
     }
     
@@ -1118,21 +1473,34 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
     if (!isTestRegion) {
       // First check format (must be 3 uppercase letters, no normalization)
       if (!iataRegex.test(locationCode)) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid format)`);
-        console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid location format: "${locationCode}"`);
-        sysMetrics.recordUnauthorizedPublish();
-        callback(new Error('Location must be exactly 3 uppercase letters (e.g., SEA, PDX, BOS) or "test"'));
-        client.close();
+        const safeLoc = locationCode.length > 32 ? `${locationCode.slice(0, 32)}...` : locationCode;
+        denyAndClosePublisher(
+          client,
+          packet,
+          isWillPacket,
+          logPrefix,
+          'invalid format',
+          `Invalid location format: "${safeLoc}"`,
+          'Location must be exactly 3 uppercase letters (e.g., SEA, PDX, BOS) or "test"',
+          callback,
+          'INVALID'
+        );
         return;
       }
       
-      // Then check if it's a valid IATA code
-      if (!isValidIATACode(locationCode)) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid IATA)`);
-        console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid IATA code: "${locationCode}"`);
-        sysMetrics.recordUnauthorizedPublish();
-        callback(new Error('Location must be a valid IATA international airport code or "test"'));
-        client.close();
+      // Then check if it's a valid IATA code (or explicitly permitted in ALLOWED_REGIONS)
+      if (!ALLOWED_REGIONS?.has(locationCode.toUpperCase()) && !isValidIATACode(locationCode)) {
+        denyAndClosePublisher(
+          client,
+          packet,
+          isWillPacket,
+          logPrefix,
+          'invalid IATA',
+          `Invalid IATA code: "${locationCode}"`,
+          'Location must be a valid IATA international airport code or "test"',
+          callback,
+          locationCode
+        );
         return;
       }
     }
@@ -1142,22 +1510,51 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
     
     // Validate it looks like a public key (64 hex chars)
     if (!/^[0-9A-F]{64}$/i.test(topicPublicKey)) {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid pubkey format)`);
-      console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid public key format in topic`);
-      sysMetrics.recordUnauthorizedPublish();
-      callback(new Error('Public key in topic must be 64 hex characters'));
-      client.close();
+      denyAndClosePublisher(
+        client,
+        packet,
+        isWillPacket,
+        logPrefix,
+        'invalid pubkey format',
+        'Invalid public key format in topic',
+        'Public key in topic must be 64 hex characters',
+        callback
+      );
       return;
     }
     
     // Validate topic public key matches authenticated client
     const clientPublicKey = (client as any).publicKey.toUpperCase();
     if (topicPublicKey !== clientPublicKey) {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (pubkey mismatch)`);
-      console.log(`${logPrefix} [DISCONNECT] Closing client - Public key mismatch`);
-      sysMetrics.recordUnauthorizedPublish();
-      callback(new Error('Public key in topic must match authenticated public key'));
-      client.close();
+      denyAndClosePublisher(
+        client,
+        packet,
+        isWillPacket,
+        logPrefix,
+        'pubkey mismatch',
+        'Public key mismatch',
+        'Public key in topic must match authenticated public key',
+        callback
+      );
+      return;
+    }
+
+    const normalizedLocation = isTestRegion ? 'test' : locationCode.toUpperCase();
+
+    // Enforce ALLOWED_REGIONS for Observer connections:
+    // Immediately drop the packet, block the Observer's public key for 1 minute, and terminate the session.
+    if (!isRegionAllowed(normalizedLocation, ALLOWED_REGIONS)) {
+      denyAndClosePublisher(
+        client,
+        packet,
+        isWillPacket,
+        logPrefix,
+        `unapproved IATA region: "${normalizedLocation}"`,
+        `Unapproved IATA region: "${normalizedLocation}" (blocking observer for 60s)`,
+        `IATA region "${normalizedLocation}" is not permitted on this broker`,
+        callback,
+        normalizedLocation
+      );
       return;
     }
 
@@ -1184,7 +1581,6 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
     }
 
     // Normalize the topic to UPPERCASE for IATA codes and public key component
-    const normalizedLocation = isTestRegion ? 'test' : locationCode.toUpperCase();
     const normalizedTopic = `meshcore/${normalizedLocation}/${clientPublicKey}/${subtopic}`;
     (client as any).currentIata = normalizedLocation;
     
@@ -1219,27 +1615,52 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
       return;
     }
 
-    // Validate that the message contains origin_id matching the authenticated public key
+    // Validate that the message is a JSON object and origin_id matches the authenticated public key
     try {
-      const message = getParsedJson(packet.payload);
+      let message = getParsedJson(packet.payload);
+      if (!message || typeof message !== 'object' || Array.isArray(message)) {
+        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (payload must be a JSON object)`);
+        sysMetrics.recordUnauthorizedPublish();
+        callback(new Error('Message must be a JSON object'));
+        return;
+      }
+
+      if (subtopic === 'packets' && (message.origin_id === undefined || message.origin_id === '')) {
+        // OffbandMesh #727 sec4 omits origin_id on /packets; bind from verified topic/session pubkey
+        const enrichedMessage = { ...message, origin_id: clientPublicKey };
+        const enrichedBuf = Buffer.from(JSON.stringify(enrichedMessage), 'utf-8');
+        if (enrichedBuf.length > mqttConfig.maxPacketBytes) {
+          console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (enriched payload exceeds limit ${mqttConfig.maxPacketBytes}B)`);
+          sysMetrics.recordUnauthorizedPublish();
+          callback(new Error(`Payload size exceeds maximum allowed size of ${mqttConfig.maxPacketBytes} bytes`));
+          return;
+        }
+        packet.payload = enrichedBuf;
+        parsedPayloadCache.set(enrichedBuf, enrichedMessage);
+        message = enrichedMessage;
+        if (isDebug) {
+          console.log(`${logPrefix} [AUTHZ] Populated missing origin_id on /packets from authenticated pubkey`);
+        }
+      } else {
+        if (typeof message.origin_id !== 'string' || !message.origin_id.trim()) {
+          console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (missing origin_id)`);
+          sysMetrics.recordUnauthorizedPublish();
+          callback(new Error('Message must contain origin_id field'));
+          return;
+        }
+
+        const messageOriginId = message.origin_id.trim().toUpperCase();
+        const normalizedClientKey = clientPublicKey.toUpperCase();
+
+        if (messageOriginId !== normalizedClientKey) {
+          console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (origin_id mismatch)`);
+          sysMetrics.recordUnauthorizedPublish();
+          callback(new Error('origin_id must match authenticated public key'));
+          return;
+        }
+      }
+
       (packet as any)._parsedJson = message;
-      
-      if (!message || typeof message.origin_id !== 'string' || !message.origin_id) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (missing origin_id)`);
-        sysMetrics.recordUnauthorizedPublish();
-        callback(new Error('Message must contain origin_id field'));
-        return;
-      }
-      
-      const messageOriginId = message.origin_id.toUpperCase();
-      const normalizedClientKey = clientPublicKey.toUpperCase();
-      
-      if (messageOriginId !== normalizedClientKey) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (origin_id mismatch)`);
-        sysMetrics.recordUnauthorizedPublish();
-        callback(new Error('origin_id must match authenticated public key'));
-        return;
-      }
 
       // Track with abuse detector and enforce 4-hour temporary mute timeout if enabled
       const trustState = abuseDetector.getClientStats(clientPublicKey);
@@ -1289,6 +1710,121 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
         dropPacketSilently(packet, callback);
         return;
       }
+
+      // Handle terminating LWT /status publishes: defer across grace window so rapid reconnects
+      // cancel spurious "offline" flickers, and advance stale CONNECT-time timestamps to >= lastTs
+      if (isWillPacket && subtopic === 'status') {
+        const willTopic = packet.topic;
+        const willQos: 0 | 1 = packet.qos === 1 ? 1 : 0;
+        const originalPayloadBuf = ensureBuffer(packet.payload);
+
+        if (LWT_GRACE_MS > 0) {
+          const existingPending = pendingPublisherWills.get(clientPublicKey);
+          if (existingPending) {
+            clearTimeout(existingPending.timer);
+          }
+
+          const timer = setTimeout(() => {
+            pendingPublisherWills.delete(clientPublicKey);
+            if (isShuttingDown) {
+              return;
+            }
+            const activeSet = activePublishersByKey.get(clientPublicKey);
+            if (activeSet && activeSet.size > 0) {
+              if (isDebug) {
+                console.log(`${logPrefix} [LWT] Skipping deferred LWT (publisher already online)`);
+              }
+              return;
+            }
+            const refreshedBuf = refreshLwtPayloadIfStale(message, clientPublicKey, originalPayloadBuf, client);
+            if (!refreshedBuf) {
+              if (isDebug) {
+                console.log(`${logPrefix} [LWT] Dropping stale deferred LWT (newer status received from another session or peer)`);
+              }
+              sysMetrics.recordStaleStatusFiltered();
+              return;
+            }
+            (aedes as any).publish(
+              {
+                cmd: 'publish',
+                topic: willTopic,
+                payload: refreshedBuf,
+                qos: willQos,
+                dup: false,
+                retain: false,
+              },
+              client,
+              (err: any) => {
+                if (err) {
+                  console.error(`${logPrefix} [LWT] Failed to publish deferred LWT:`, err);
+                }
+              }
+            );
+          }, LWT_GRACE_MS);
+
+          if (timer.unref) {
+            timer.unref();
+          }
+
+          pendingPublisherWills.set(clientPublicKey, {
+            timer,
+            topic: willTopic,
+            qos: willQos,
+            message,
+            payloadBuf: originalPayloadBuf,
+            client,
+            scheduledAt: Date.now(),
+          });
+
+          if (isDebug) {
+            console.log(`${logPrefix} [LWT] Deferred LWT publish for ${LWT_GRACE_MS}ms -> ${willTopic}`);
+          }
+          dropPacketSilently(packet, callback);
+          return;
+        }
+
+        // LWT_GRACE_MS === 0: suppress if another session for this observer is already active
+        const activeSet = activePublishersByKey.get(clientPublicKey);
+        if (activeSet) {
+          for (const activeClient of activeSet) {
+            if (activeClient !== client) {
+              if (isDebug) {
+                console.log(`${logPrefix} [LWT] Suppressing LWT (another session already active)`);
+              }
+              dropPacketSilently(packet, callback);
+              return;
+            }
+          }
+        }
+
+        const refreshedBuf = refreshLwtPayloadIfStale(message, clientPublicKey, originalPayloadBuf, client);
+        if (!refreshedBuf) {
+          if (isDebug) {
+            console.log(`${logPrefix} [LWT] Dropping stale LWT (newer status received from another session or peer)`);
+          }
+          sysMetrics.recordStaleStatusFiltered();
+          dropPacketSilently(packet, callback);
+          return;
+        }
+        if (refreshedBuf !== originalPayloadBuf) {
+          packet.payload = refreshedBuf;
+          (packet as any)._parsedJson = getParsedJson(refreshedBuf);
+        }
+        if (isDebug) {
+          console.log(`${logPrefix} [AUTHZ] ✓ LWT publish authorized -> ${packet.topic}`);
+        }
+        callback(null);
+        return;
+      }
+
+      if (subtopic === 'status' && message.timestamp !== undefined) {
+        const nowMs = Date.now();
+        const ownRawTs = parseStatusTimestampMs(message.timestamp, nowMs);
+        if (ownRawTs > 0) {
+          const ownEffectiveTs = Math.min(ownRawTs, nowMs + MAX_FUTURE_STATUS_SKEW_MS);
+          (client as any).lastOwnStatusTs = Math.max((client as any).lastOwnStatusTs || 0, ownEffectiveTs);
+        }
+      }
       
       if (isDebug) {
         console.log(`${logPrefix} [AUTHZ] ✓ Publish authorized -> ${packet.topic}`);
@@ -1334,6 +1870,27 @@ aedes.authorizeSubscribe = (client, subscription, callback) => {
   const logPrefix = getClientLogPrefix(client);
   const clientType = (client as any).clientType;
 
+  // Enforce maximum topic length before parsing segments or storing/logging topic strings
+  if (subscription.topic && subscription.topic.length > MAX_TOPIC_LENGTH) {
+    const safeTopic = formatTopicForLog(subscription.topic);
+    console.log(`${logPrefix} [AUTHZ] ✗ Subscribe denied -> ${safeTopic} (topic length ${subscription.topic.length}B exceeds limit ${MAX_TOPIC_LENGTH}B)`);
+    if (clientType === ClientType.PUBLISHER) {
+      const clientPublicKey = ((client as any).publicKey || '').toUpperCase();
+      if (clientPublicKey) {
+        observerRegionBlocklist.block(clientPublicKey, 'INVALID');
+      }
+      suppressWill(client);
+      callback(new Error(`Topic exceeds maximum allowed length of ${MAX_TOPIC_LENGTH} bytes`));
+      client.close();
+      return;
+    }
+    if (clientType === ClientType.CLIENT_PUBLISHER) {
+      closeUnauthorizedClient(client);
+    }
+    callback(new Error(`Topic exceeds maximum allowed length of ${MAX_TOPIC_LENGTH} bytes`));
+    return;
+  }
+
   // Role 5 CoreDrive client publishers are strictly publish-only
   if (clientType === ClientType.CLIENT_PUBLISHER) {
     console.log(`${logPrefix} [AUTHZ] ✗ Subscribe denied (client_publisher) -> ${subscription.topic}`);
@@ -1354,9 +1911,42 @@ aedes.authorizeSubscribe = (client, subscription, callback) => {
     if (subscription.topic.endsWith('/serial/commands')) {
       const parts = subscription.topic.split('/');
       if (parts.length === 5 && parts[0] === 'meshcore' && parts[3] === 'serial') {
+        const iata = parts[1].trim();
         const topicPublicKey = parts[2].toUpperCase();
         const clientPublicKey = ((client as any).publicKey || '').toUpperCase();
         if (topicPublicKey === clientPublicKey && clientPublicKey.length === 64) {
+          const isTestRegion = iata.toLowerCase() === 'test';
+          const normalizedIata = isTestRegion ? 'test' : iata.toUpperCase();
+          const safeIata = iata.length > 32 ? `${iata.slice(0, 32)}...` : iata;
+          let badReason: string | null = null;
+          let errMessage = '';
+          let blockCode = normalizedIata;
+
+          if (iata === 'XXX') {
+            badReason = 'XXX is a placeholder location code';
+            errMessage = 'XXX is a placeholder - please configure your actual IATA location code';
+            blockCode = 'XXX';
+          } else if (!isTestRegion && !/^[A-Z]{3}$/.test(iata)) {
+            badReason = `Invalid location format: "${safeIata}"`;
+            errMessage = 'Location must be exactly 3 uppercase letters (e.g., SEA, PDX, BOS) or "test"';
+            blockCode = 'INVALID';
+          } else if (!isTestRegion && !ALLOWED_REGIONS?.has(normalizedIata) && !isValidIATACode(iata)) {
+            badReason = `Invalid IATA code: "${iata}"`;
+            errMessage = 'Location must be a valid IATA international airport code or "test"';
+          } else if (!isRegionAllowed(normalizedIata, ALLOWED_REGIONS)) {
+            badReason = `Unapproved IATA region: "${normalizedIata}"`;
+            errMessage = `IATA region "${normalizedIata}" is not permitted on this broker`;
+          }
+
+          if (badReason) {
+            console.log(`${logPrefix} [AUTHZ] ✗ Subscribe denied -> ${formatTopicForLog(subscription.topic)} (${badReason})`);
+            console.log(`${logPrefix} [DISCONNECT] Closing client and blocking observer for 60s - ${badReason}`);
+            observerRegionBlocklist.block(clientPublicKey, blockCode);
+            suppressWill(client);
+            callback(new Error(errMessage));
+            client.close();
+            return;
+          }
           console.log(`${logPrefix} [AUTHZ] ✓ Subscribe authorized (own serial/commands) -> ${subscription.topic}`);
           callback(null, subscription);
           return;
@@ -1365,6 +1955,7 @@ aedes.authorizeSubscribe = (client, subscription, callback) => {
     }
     console.log(`${logPrefix} [AUTHZ] ✗ Subscribe denied (publisher) -> ${subscription.topic}`);
     console.log(`${logPrefix} [DISCONNECT] Closing client - Publishers cannot subscribe`);
+    suppressWill(client);
     callback(new Error('Publisher clients are publish-only'));
     client.close();
     return;
@@ -1381,11 +1972,6 @@ aedes.authorizeSubscribe = (client, subscription, callback) => {
   console.log(`${logPrefix} [AUTHZ] ✗ Subscribe denied -> ${subscription.topic} (unknown client type)`);
   callback(new Error('Unknown client type'));
 };
-
-// Track last seen status timestamp per origin_id to prevent race conditions (bounded to 10,000 origins)
-const lastStatusTimestamps = new Map<string, number>();
-const MAX_STATUS_ORIGINS = 10_000;
-const MAX_FUTURE_STATUS_SKEW_MS = 60_000;
 
 // Authorization handler for forwarding messages to subscribers (filter sensitive data)
 aedes.authorizeForward = (client, packet) => {
@@ -1435,12 +2021,13 @@ aedes.authorizeForward = (client, packet) => {
   if (packet.topic.endsWith('/status') && packet.payload && packet.payload.length > 0) {
     try {
       const message = getParsedJson(packet.payload);
-      const originId = message?.origin_id;
-      const rawTimestamp = message?.timestamp ? new Date(message.timestamp).getTime() : 0;
+      const originId = typeof message?.origin_id === 'string' ? message.origin_id.trim().toUpperCase() : '';
+      const now = Date.now();
+      const rawTimestamp = message?.timestamp !== undefined ? parseStatusTimestampMs(message.timestamp, now) : 0;
       
       if (originId && rawTimestamp && !isNaN(rawTimestamp)) {
         // Clamp future timestamps to prevent future-timestamp poisoning DoS
-        const effectiveTimestamp = Math.min(rawTimestamp, Date.now() + MAX_FUTURE_STATUS_SKEW_MS);
+        const effectiveTimestamp = Math.min(rawTimestamp, now + MAX_FUTURE_STATUS_SKEW_MS);
         const lastTimestamp = lastStatusTimestamps.get(originId) || 0;
         
         if (effectiveTimestamp < lastTimestamp) {
@@ -1450,12 +2037,8 @@ aedes.authorizeForward = (client, packet) => {
           sysMetrics.recordStaleStatusFiltered();
           return null;
         }
-        
-        if (!lastStatusTimestamps.has(originId) && lastStatusTimestamps.size >= MAX_STATUS_ORIGINS) {
-          const oldestKey = lastStatusTimestamps.keys().next().value;
-          if (oldestKey) lastStatusTimestamps.delete(oldestKey);
-        }
-        lastStatusTimestamps.set(originId, effectiveTimestamp);
+
+        recordLastStatusTimestamp(originId, effectiveTimestamp);
       }
     } catch (error) {
       if (isDebug) {
@@ -1536,6 +2119,28 @@ aedes.on('client', (client) => {
   // Track when this client connected for disconnect timing and $SYS metrics
   (client as any).connectedAt = Date.now();
   sysMetrics.recordClientConnected((aedes as any).connectedClients || 1);
+
+  if ((client as any).clientType === ClientType.PUBLISHER && (client as any).publicKey) {
+    const pubKey = String((client as any).publicKey).toUpperCase();
+    let activeSet = activePublishersByKey.get(pubKey);
+    if (!activeSet) {
+      activeSet = new Set();
+      activePublishersByKey.set(pubKey, activeSet);
+    }
+    activeSet.add(client);
+
+    // Cancel any deferred LWT waiting in the grace window once the replacement session is registered
+    const pendingWill = pendingPublisherWills.get(pubKey);
+    if (pendingWill) {
+      clearTimeout(pendingWill.timer);
+      pendingPublisherWills.delete(pubKey);
+      if (isDebug) {
+        console.log(
+          `${logPrefix} [LWT] Cancelled pending LWT (reconnected within ${Date.now() - pendingWill.scheduledAt}ms)`
+        );
+      }
+    }
+  }
   
   // Hook into the client's stream close event when debug logging is enabled
   const stream = (client as any).stream;
@@ -1568,10 +2173,20 @@ aedes.on('clientDisconnect', (client) => {
       console.log(`${logPrefix} [CLIENT] Disconnect details - clientType: ${(client as any).clientType}, publicKey: ${(client as any).publicKey?.substring(0, 8)}`);
     }
     
-    // Clean up subscriber/peer/client_publisher account connection tracking
+    // Clean up publisher, subscriber, peer, and client_publisher tracking
     const clientType = (client as any).clientType;
     const username = (client as any).username;
     const connToken = (client as any)._connToken || client.id;
+    if (clientType === ClientType.PUBLISHER && (client as any).publicKey) {
+      const pubKey = String((client as any).publicKey).toUpperCase();
+      const activeSet = activePublishersByKey.get(pubKey);
+      if (activeSet) {
+        activeSet.delete(client);
+        if (activeSet.size === 0) {
+          activePublishersByKey.delete(pubKey);
+        }
+      }
+    }
     if (
       (clientType === ClientType.SUBSCRIBER ||
         clientType === ClientType.PEER ||
@@ -1704,12 +2319,11 @@ wsServer.on('connection', (ws, req) => {
       console.log(`[WEBSOCKET] New WebSocket connection from ${clientIP}`);
     }
   
-    // Enable WebSocket ping/pong to keep connection alive
-    ws.on('ping', (data) => {
+    // Enable WebSocket ping/pong logging (ws v8 autoPong: true already replies with PONG)
+    ws.on('ping', () => {
       if (isDebug) {
-        console.log(`[WEBSOCKET] Received WebSocket PING from ${clientIP}, sending PONG`);
+        console.log(`[WEBSOCKET] Received WebSocket PING from ${clientIP} (autoPong enabled)`);
       }
-      ws.pong(data);
     });
     
     ws.on('pong', () => {
@@ -1806,6 +2420,7 @@ wsServer.on('connection', (ws, req) => {
       const clientInfo = (stream as any).client;
       const wasAuthenticated = (stream as any).authenticated;
       const isTrustedPeer = Boolean((stream as any).trustedPeer);
+      const isRegionBlocked = Boolean((stream as any).regionBlocked);
       const hasValidAuth = clientInfo && (clientInfo as any).clientType;
       
       if (hasValidAuth) {
@@ -1816,7 +2431,7 @@ wsServer.on('connection', (ws, req) => {
       } else {
         console.log(`[C:${clientInfo?.id || 'null'}] [WEBSOCKET] Connection closed (unauthenticated) from ${clientIP} - Code: ${code}, Reason: ${reason.toString() || 'none'}`);
         
-        if (!wasAuthenticated && !isTrustedPeer) {
+        if (!wasAuthenticated && !isTrustedPeer && !isRegionBlocked) {
           const blocked = rateLimiter.recordFailure(clientIP);
           if (blocked) {
             console.log(`[RATE_LIMIT] IP ${clientIP} has been blocked`);
@@ -1899,6 +2514,7 @@ if (ENABLE_TCP) {
       const clientInfo = (socket as any).client;
       const wasAuthenticated = (socket as any).authenticated;
       const isTrustedPeer = Boolean((socket as any).trustedPeer);
+      const isRegionBlocked = Boolean((socket as any).regionBlocked);
       const hasValidAuth = clientInfo && (clientInfo as any).clientType;
 
       if (hasValidAuth) {
@@ -1908,7 +2524,7 @@ if (ENABLE_TCP) {
         }
       } else {
         console.log(`[C:${clientInfo?.id || 'null'}] [TCP] Connection closed (unauthenticated) from ${clientIP}`);
-        if (!wasAuthenticated && !isTrustedPeer) {
+        if (!wasAuthenticated && !isTrustedPeer && !isRegionBlocked) {
           const blocked = rateLimiter.recordFailure(clientIP);
           if (blocked) {
             console.log(`[RATE_LIMIT] IP ${clientIP} has been blocked`);
@@ -1952,6 +2568,11 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log(`$SYS Telemetry Interval:    ${mqttConfig.sysIntervalMs}ms (Admin-only, retained)`);
   console.log(`Log Level:                  ${mqttConfig.logLevel}`);
   console.log(
+    `Allowed Regions:            ${
+      ALLOWED_REGIONS ? `${Array.from(ALLOWED_REGIONS).join(', ')} (${ALLOWED_REGIONS.size})` : 'ALL (unrestricted)'
+    }`
+  );
+  console.log(
     `Client Topics (CoreDrive):  ${
       clientTopicConfig.enabled ? 'Enabled (meshcore/client/*)' : 'Disabled (ENABLE_CLIENT_TOPICS=false)'
     }`
@@ -1986,6 +2607,10 @@ function shutdown(): void {
   if (isShuttingDown) return;
   isShuttingDown = true;
   console.log('\n[SHUTDOWN] Closing MQTT broker...');
+  for (const pending of pendingPublisherWills.values()) {
+    clearTimeout(pending.timer);
+  }
+  pendingPublisherWills.clear();
   sysMetrics.stop();
   if (peerBridgeManager) {
     peerBridgeManager.shutdown();
@@ -1996,6 +2621,7 @@ function shutdown(): void {
   httpServer.close();
   rateLimiter.destroy();
   clientRateLimiter.destroy();
+  observerRegionBlocklist.destroy();
   abuseDetector.shutdown();
   aedes.close(() => {
     console.log('[SHUTDOWN] Broker closed');
