@@ -15,11 +15,13 @@ import {
   loadMqttConfig,
   loadAbuseConfig,
   loadSubscriberConfig,
+  loadSubscriberAccounts,
   loadPeerConfig,
   loadClientTopicConfig,
   loadRegionConfig,
   loadScaleConfig,
 } from './config.js';
+import { getActiveConfigFile } from './config-file.js';
 import { timingSafeCompare } from './crypto-utils.js';
 import { MqttStreamValidator } from './mqtt-packet-validator.js';
 import { SysMetricsCollector, SubscriberAccountMeta } from './sys-metrics.js';
@@ -136,70 +138,37 @@ const subscriberAccountsMeta = new Map<string, SubscriberAccountMeta>();
 const clientPublisherConnsByIP = new Map<string, Set<string>>();
 let connectionSeq = 0;
 
-let subscriberIndex = 1;
-while (true) {
-  const subscriberEnvVar = process.env[`SUBSCRIBER_${subscriberIndex}`];
-  if (!subscriberEnvVar) {
-    break;
+const loadedSubscriberAccounts = loadSubscriberAccounts(
+  subscriberConfig.defaultMaxConnections,
+  clientTopicConfig.maxConnectionsDefault
+);
+
+const roleNames: Record<SubscriberRole, string> = {
+  [SubscriberRole.ADMIN]: 'admin',
+  [SubscriberRole.FULL_ACCESS]: 'full_access',
+  [SubscriberRole.LIMITED]: 'limited',
+  [SubscriberRole.PEER]: 'peer',
+  [SubscriberRole.CLIENT_PUBLISHER]: 'client_publisher',
+};
+
+for (const account of loadedSubscriberAccounts) {
+  const role = account.role as SubscriberRole;
+  subscriberUsers.set(account.username, account.password);
+  subscriberRoles.set(account.username, role);
+  subscriberMaxConnections.set(account.username, account.maxConnections);
+
+  const activeSet = new Set<string>();
+  subscriberActiveConnections.set(account.username, activeSet);
+
+  subscriberAccountsMeta.set(account.username, {
+    roleName: roleNames[role],
+    maxConnections: account.maxConnections,
+    activeConnections: activeSet,
+  });
+  console.log(`[CONFIG] Loaded subscriber user: ${account.username} (role: ${roleNames[role]}, maxConnections: ${account.maxConnections})`);
+  if (role === SubscriberRole.CLIENT_PUBLISHER && !clientTopicConfig.enabled) {
+    console.warn(`[CONFIG] Warning: Role 5 client_publisher account "${account.username}" configured while ENABLE_CLIENT_TOPICS=false (logins will be rejected until enabled)`);
   }
-  
-  const parts = subscriberEnvVar.split(':').map(s => s.trim());
-  const username = parts[0];
-  const password = parts[1];
-  const roleStr = parts[2];
-  const maxConnStr = parts[3];
-  
-  if (username && password) {
-    subscriberUsers.set(username, password);
-    
-    // Parse and store role (default to LIMITED if not specified or invalid)
-    let role = SubscriberRole.LIMITED;
-    if (roleStr) {
-      const roleNum = parseInt(roleStr);
-      if (roleNum === 1 || roleNum === 2 || roleNum === 3 || roleNum === 4 || roleNum === 5) {
-        role = roleNum as SubscriberRole;
-      }
-    }
-    subscriberRoles.set(username, role);
-    
-    // Parse and store max connections (D or empty = default, number = override)
-    let maxConn =
-      role === SubscriberRole.CLIENT_PUBLISHER
-        ? clientTopicConfig.maxConnectionsDefault
-        : subscriberConfig.defaultMaxConnections;
-    if (maxConnStr && maxConnStr.toUpperCase() !== 'D') {
-      const parsedMax = parseInt(maxConnStr);
-      if (!isNaN(parsedMax) && parsedMax > 0) {
-        maxConn = parsedMax;
-      }
-    }
-    subscriberMaxConnections.set(username, maxConn);
-    
-    // Initialize active connections set for this user
-    const activeSet = new Set<string>();
-    subscriberActiveConnections.set(username, activeSet);
-    
-    const roleNames: Record<SubscriberRole, string> = {
-      [SubscriberRole.ADMIN]: 'admin',
-      [SubscriberRole.FULL_ACCESS]: 'full_access', 
-      [SubscriberRole.LIMITED]: 'limited',
-      [SubscriberRole.PEER]: 'peer',
-      [SubscriberRole.CLIENT_PUBLISHER]: 'client_publisher',
-    };
-    subscriberAccountsMeta.set(username, {
-      roleName: roleNames[role],
-      maxConnections: maxConn,
-      activeConnections: activeSet,
-    });
-    console.log(`[CONFIG] Loaded subscriber user: ${username} (role: ${roleNames[role]}, maxConnections: ${maxConn})`);
-    if (role === SubscriberRole.CLIENT_PUBLISHER && !clientTopicConfig.enabled) {
-      console.warn(`[CONFIG] Warning: Role 5 client_publisher account "${username}" configured while ENABLE_CLIENT_TOPICS=false (logins will be rejected until enabled)`);
-    }
-  } else {
-    console.warn(`[CONFIG] Invalid format for SUBSCRIBER_${subscriberIndex} (value redacted)`);
-  }
-  
-  subscriberIndex++;
 }
 
 if (subscriberUsers.size === 0) {
@@ -2032,6 +2001,8 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log(`║         ${bannerTitle}║`);
   console.log('╚════════════════════════════════════════════════════════════╝');
   console.log(`Runtime Environment:        Node.js ${process.version} (${process.platform}/${process.arch}, aedes v${aedesVer})`);
+  const activeConfig = getActiveConfigFile();
+  console.log(`Configuration Source:       ${activeConfig ? activeConfig.path : 'Environment / .env'}`);
   if (peerIdentity) {
     console.log(`Broker Peer Public Key:     ${peerIdentity.publicKeyHex}`);
   }

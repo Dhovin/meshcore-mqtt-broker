@@ -47,7 +47,17 @@ services:
       - ENABLE_TCP_MQTT=${ENABLE_TCP_MQTT:-false}
       - MQTT_TCP_PORT=${MQTT_TCP_PORT:-1883}
       - MQTT_HOST=0.0.0.0
+      - CONFIG_FILE=${CONFIG_FILE:-}
       - AUTH_EXPECTED_AUDIENCE=${AUTH_EXPECTED_AUDIENCE-}
+      - ALLOWED_REGIONS=${ALLOWED_REGIONS:-}
+      - REGION_ENFORCEMENT_ENABLED=${REGION_ENFORCEMENT_ENABLED:-false}
+      - REGION_MAX_CLIENTS_PER_IATA=${REGION_MAX_CLIENTS_PER_IATA:-3}
+      - ENABLE_SCALE=${ENABLE_SCALE:-false}
+      - SCALE_REDIS_HOST=${SCALE_REDIS_HOST:-127.0.0.1}
+      - SCALE_REDIS_PORT=${SCALE_REDIS_PORT:-6379}
+      - SCALE_REDIS_PASSWORD=${SCALE_REDIS_PASSWORD:-}
+      - SCALE_REDIS_DB=${SCALE_REDIS_DB:-0}
+      - SCALE_INSTANCE_ID=${SCALE_INSTANCE_ID:-0}
       - HTTP_REDIRECT_URL=${HTTP_REDIRECT_URL:-}
       - MQTT_MAX_PACKET_BYTES=${MQTT_MAX_PACKET_BYTES:-65536}
       - MQTT_SYS_INTERVAL_MS=${MQTT_SYS_INTERVAL_MS:-10000}
@@ -82,8 +92,13 @@ Scroll down to the **Environment variables** section in Portainer and click **+ 
 | Name | Example Value | Description |
 | :--- | :--- | :--- |
 | `PUID` / `PGID` | `1000` / `1000` | UID / GID for `/data` ownership and non-root execution |
+| `CONFIG_FILE` | `/data/config.json` | *(Optional)* Path to a JSON config file (see `config.example.json`); JSON keys override env defaults |
 | `MQTT_WS_PORT` | `8883` | Host and container port for WebSockets |
-| `AUTH_EXPECTED_AUDIENCE` | `mqtt.yourdomain.com` | Expected JWT audience claim (leave empty to skip audience validation) |
+| `AUTH_EXPECTED_AUDIENCE` | `mqtt.yourdomain.com` | *(Optional)* Expected JWT audience claim (leave empty or omit to skip audience validation) |
+| `ALLOWED_REGIONS` | `SEA,PDX` | *(Optional)* Comma-separated IATA allowlist (`test` is also filterable); filters publishers and Role 4 peers |
+| `REGION_ENFORCEMENT_ENABLED` | `false` | *(Optional)* Set `true` to cap concurrent publishers per IATA code |
+| `REGION_MAX_CLIENTS_PER_IATA` | `3` | *(Optional)* Max concurrent publishers per IATA code when `REGION_ENFORCEMENT_ENABLED=true` |
+| `ENABLE_SCALE` | `false` | *(Optional)* Set `true` to share broker state across instances via Redis (`SCALE_REDIS_*`, `SCALE_INSTANCE_ID`) |
 | `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` | `2` | Default max concurrent connections per subscriber account |
 | `SUBSCRIBER_1` | `viewer1:yourpassword:2` | Subscriber user (`user:pass:role:maxConns`, sequential from `SUBSCRIBER_1`) |
 | `SUBSCRIBER_2` | `admin:adminpassword:1:10` | Subscriber user (`1`=Admin, `2`=Full, `3`=Limited, `4`=Peer) |

@@ -76,11 +76,11 @@ Click **+ Add another Port, Variable, Line or Device** to create each variable r
     - **Config Type**: `Variable` | **Name**: `PUID` | **Key**: `PUID` | **Value**: `99` *(unRAID `nobody` user)*
     - **Config Type**: `Variable` | **Name**: `PGID` | **Key**: `PGID` | **Value**: `100` *(unRAID `users` group)*
 
-2. **Authentication Audience**:
+2. **Authentication Audience (Optional)**:
    - **Config Type**: `Variable`
    - **Name**: `AUTH_EXPECTED_AUDIENCE`
    - **Key**: `AUTH_EXPECTED_AUDIENCE`
-   - **Value**: `mqtt.yourdomain.com` *(Match your external domain or Cloudflare Tunnel endpoint, or leave empty to skip audience validation)*
+   - **Value**: `mqtt.yourdomain.com` *(Match your external domain or Cloudflare Tunnel endpoint, or leave empty/omit to skip audience validation)*
 
 3. **Default Subscriber Max Connections (Optional)**:
    - **Config Type**: `Variable`
@@ -130,6 +130,12 @@ Click **+ Add another Port, Variable, Line or Device** to create each variable r
 11. **Peer Broker Interconnect (Optional)**:
     - **Config Type**: `Variable` | **Name**: `Authorized Inbound Peers` | **Key**: `AUTHORIZED_PEERS` | **Value**: *(Comma-separated 64-char hex Ed25519 public keys of remote peer brokers allowed to push into this broker)*
     - **Config Type**: `Variable` | **Name**: `Outbound Peer 1` | **Key**: `PEER_1` | **Value**: *(e.g. `wss://peer.yourdomain.com|peer.yourdomain.com`)*
+
+12. **JSON Config, Region Filtering & Redis Scaling (Optional)**:
+    - **Config Type**: `Variable` | **Name**: `JSON Config File` | **Key**: `CONFIG_FILE` | **Value**: *(e.g. `/data/config.json` if you place a `config.json` in `/mnt/user/appdata/meshcore-mqtt-broker`; see `config.example.json`)*
+    - **Config Type**: `Variable` | **Name**: `Allowed IATA Regions` | **Key**: `ALLOWED_REGIONS` | **Value**: *(Optional comma-separated IATA allowlist, e.g. `SEA,PDX`; `test` is also filterable)*
+    - **Config Type**: `Variable` | **Name**: `Per-IATA Publisher Cap` | **Key**: `REGION_ENFORCEMENT_ENABLED` / `REGION_MAX_CLIENTS_PER_IATA` | **Value**: `false` / `3`
+    - **Config Type**: `Variable` | **Name**: `Redis Clustering` | **Key**: `ENABLE_SCALE` / `SCALE_REDIS_HOST` / `SCALE_REDIS_PORT` / `SCALE_REDIS_DB` / `SCALE_INSTANCE_ID` | **Value**: `false` / `127.0.0.1` / `6379` / `0` / `0`
 
 ---
 

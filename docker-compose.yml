@@ -22,6 +22,7 @@ services:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
       - LOG_LEVEL=${LOG_LEVEL:-info}
+      - CONFIG_FILE=${CONFIG_FILE:-}
       - MQTT_WS_PORT=${MQTT_WS_PORT:-8883}
       - ENABLE_TCP_MQTT=${ENABLE_TCP_MQTT:-false}
       - MQTT_TCP_PORT=${MQTT_TCP_PORT:-1883}
@@ -87,6 +88,8 @@ services:
       - ABUSE_STATE_RETENTION_MS=${ABUSE_STATE_RETENTION_MS:-604800000}
     volumes:
       - meshcore_data:/data
+      # Optional: mount a JSON config file and set CONFIG_FILE=/data/config.json
+      # - ./config.json:/data/config.json:ro
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --max-redirect=0 --spider http://127.0.0.1:$${MQTT_WS_PORT:-8883}/health || exit 1"]
       interval: 30s

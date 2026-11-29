@@ -1,0 +1,90 @@
+{
+  "logLevel": "info",
+  "mqtt": {
+    "host": "0.0.0.0",
+    "wsPort": 8883,
+    "enableTcp": false,
+    "tcpPort": 1883,
+    "httpRedirectUrl": "",
+    "maxPacketBytes": 65536,
+    "sysIntervalMs": 10000
+  },
+  "auth": {
+    "expectedAudience": ""
+  },
+  "allowedRegions": null,
+  "regionLimiter": {
+    "enabled": false,
+    "maxClientsPerIata": 3
+  },
+  "scale": {
+    "enabled": false,
+    "redisHost": "127.0.0.1",
+    "redisPort": 6379,
+    "redisPassword": "",
+    "redisDb": 0,
+    "instanceId": "0"
+  },
+  "subscribers": {
+    "defaultMaxConnections": 2,
+    "accounts": [
+      {
+        "username": "viewer1",
+        "password": "your-secure-password-here",
+        "role": 2
+      },
+      {
+        "username": "admin",
+        "password": "admin-password-here",
+        "role": 1,
+        "maxConnections": 10
+      },
+      {
+        "username": "limited",
+        "password": "limited-password",
+        "role": 3,
+        "maxConnections": "D"
+      }
+    ]
+  },
+  "clientTopics": {
+    "enabled": false,
+    "allowedPubkeys": [],
+    "rateLimitBurst": 150,
+    "rateLimitPerSec": 5,
+    "maxConnectionsDefault": 50,
+    "maxConnectionsPerIp": 5,
+    "allowLimitedSubscribers": false,
+    "peerForwardEnabled": false
+  },
+  "peers": {
+    "privateKey": "",
+    "authorizedKeys": [],
+    "maxQueueSize": 5000,
+    "maxQueueBytes": 8388608,
+    "queueTtlMs": 600000,
+    "rateLimitPerSec": 500,
+    "targets": []
+  },
+  "abuse": {
+    "enforcementEnabled": false,
+    "muteDurationMs": 14400000,
+    "duplicateWindowSize": 100,
+    "duplicateWindowMs": 300000,
+    "duplicateThreshold": 10,
+    "maxDuplicatesPerPacket": 5,
+    "duplicateRateThreshold": 0.3,
+    "duplicateRateWindowMs": 300000,
+    "bucketCapacity": 20,
+    "bucketRefillRate": 3,
+    "maxPacketSize": 255,
+    "maxTopicsPerDay": 3,
+    "anomalyThreshold": 10,
+    "maxIataChanges24h": 3,
+    "topicHistorySize": 50,
+    "topicHistoryWindowMs": 86400000,
+    "persistencePath": "/data/abuse-detection.db",
+    "persistenceIntervalMs": 300000,
+    "stateRetentionMs": 604800000
+  }
+}

@@ -12,6 +12,7 @@ A WebSocket-based MQTT broker with MeshCore Ed25519 public key authentication, r
 - **Role-Based Subscribers**: Configurable accounts (Admin, Full Access, Limited, Peer) with timing-safe password verification and per-account concurrent connection limits
 - **IATA Region Filtering & Optional Per-IATA Cap**: Optional `ALLOWED_REGIONS` allowlist enforced at ingestion for both direct publishers (disconnects disallowed) and inbound Role 4 / peer links (silently drops disallowed, including filterable `test`), plus optional per-IATA concurrent publisher caps (`REGION_ENFORCEMENT_ENABLED`)
 - **Multi-Instance Redis Clustering**: Opt-in horizontal scaling via `ENABLE_SCALE=true` (`mqemitter-redis` + `aedes-persistence-redis`) with a ready-to-adapt nginx + Redis Compose template in [`docs/load_balancing/`](docs/load_balancing/)
+- **Flexible Configuration (`.env` or JSON)**: Configure via `.env` / environment variables or an optional JSON file (`CONFIG_FILE` / `--config`), with JSON values overriding container defaults and omitted keys falling back to env vars
 - **Multi-Peer Origin-Only Forwarding**: Connect brokers in multi-peer topologies (e.g., `Broker A -> B & C`, `Broker C -> B`) using Ed25519 JWTs (`AUTHORIZED_PEERS`) or Role 4 credentials; brokers forward **only** local observer data and never re-forward peer-received data, with cross-path packet deduplication
 - **Remote Serial Access**: Bidirectional support for admin-issued `/serial/commands` and publisher-signed `/serial/responses`
 - **Rich `$SYS/broker/#` Telemetry**: Retained JSON & scalar metrics updated every 10 seconds for Role 1 (`admin`) subscribers in **MQTT Explorer** (uptime, memory/CPU, connected publishers by IATA region, subscriber account usage, peer bridge status, rolling 1m/5m traffic rates, blocked IPs, and active violators in temporary mute timeout)
@@ -66,6 +67,8 @@ services:
       # - MQTT_TCP_PORT=1883
     volumes:
       - meshcore_data:/data
+      # Optional: mount a JSON config file and set CONFIG_FILE=/data/config.json
+      # - ./config.json:/data/config.json:ro
 
 volumes:
   meshcore_data:
@@ -109,6 +112,7 @@ docker build -t meshcore-broker:latest .
 - [Cloudflare Tunnels Guide](docs/cloudflare-tunnels.md) *(Recommended for TLS and public WebSocket ingress)*
 - [Portainer Deployment Guide](docs/portainer.md)
 - [unRAID Deployment Guide](docs/unraid.md)
+- [Multi-Instance Load Balancing Templates](docs/load_balancing/) *(Redis clustering + nginx example)*
 - [Security Audit & Hardening Documentation](docs/security-fixes.md)
 
 ---
@@ -381,20 +385,56 @@ Tracks per-publisher behavioral metrics in memory and persists state to a SQLite
 
 ## Configuration Reference
 
-All configuration is managed via environment variables in `.env` or container environment variables.
+Configuration can be supplied via environment variables / `.env`, or via an optional JSON configuration file (`CONFIG_FILE` or `--config <path>`).
 
-> **Important Note for Non-Docker Deployments**: The `Dockerfile` pre-populates default values for all environment variables. When running directly on a host (`npm start` / `npm run dev`) or via Nixpacks without Docker `ENV` defaults, copy `.env.example` to `.env` so all required variables are defined (`src/config.ts` validates required variables at startup and exits if any are undefined).
+> **Important Note for Non-Docker Deployments**: When running without `CONFIG_FILE` / `--config` directly on a host (`npm start` / `npm run dev`) or via Nixpacks without Docker `ENV` defaults, copy `.env.example` to `.env` so all required variables are defined (`src/config.ts` validates required env vars when no JSON config file is loaded). When a JSON config file is active, omitted keys automatically fall back to environment variables and built-in defaults.
 
 ```bash
 cp .env.example .env
 ```
 
+### JSON Configuration File (`CONFIG_FILE` / `--config`)
+
+Pass a JSON config file via the `CONFIG_FILE` environment variable or the `--config <path>` (or `-c <path>`) CLI flag:
+
+```bash
+# Via environment variable
+CONFIG_FILE=/data/config.json npm start
+
+# Or via CLI flag
+npm start -- --config ./config.json
+```
+
+See [`config.example.json`](config.example.json) for the complete schema. Minimal example:
+
+```json
+{
+  "allowedRegions": ["SEA", "PDX"],
+  "regionLimiter": {
+    "enabled": true,
+    "maxClientsPerIata": 3
+  },
+  "subscribers": {
+    "accounts": [
+      { "username": "admin", "password": "your-admin-password", "role": "admin", "maxConnections": 10 },
+      { "username": "viewer", "password": "your-viewer-password", "role": "full_access" }
+    ]
+  }
+}
+```
+
+**Precedence when a JSON config file is active:**
+1. Keys explicitly set in the JSON file **override** environment variables (including defaults baked into the `Dockerfile`).
+2. Keys omitted from the JSON file **fall back to** `process.env` (useful for per-instance overrides like `SCALE_INSTANCE_ID` in clustered deployments).
+3. Keys omitted from both **fall back to** built-in defaults matching `.env.example`.
+
 ### Server, Network & Auth Variables
 
 | Variable | Required in `.env` | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `MQTT_WS_PORT` | **Yes** | `8883` | Port for the HTTP / WebSocket MQTT listener |
-| `MQTT_HOST` | **Yes** | `0.0.0.0` | Host interface to bind listeners |
+| `CONFIG_FILE` | No | `""` | Optional path to a JSON configuration file (alternative/override to `.env`; see [`config.example.json`](config.example.json)) |
+| `MQTT_WS_PORT` | **Yes** *(unless using `CONFIG_FILE`)* | `8883` | Port for the HTTP / WebSocket MQTT listener |
+| `MQTT_HOST` | **Yes** *(unless using `CONFIG_FILE`)* | `0.0.0.0` | Host interface to bind listeners |
 | `AUTH_EXPECTED_AUDIENCE` | No | `""` | Optional expected `aud` claim in publisher JWT tokens (leave empty or omit to skip audience validation) |
 | `ALLOWED_REGIONS` | No | `""` | Optional comma-separated IATA allowlist (case-insensitive). Filters direct publishers (disconnects) and Role 4 / inbound peer traffic (silently drops); `test` is filterable too |
 | `REGION_ENFORCEMENT_ENABLED` | No | `false` | Optional per-IATA concurrent publisher cap (`true` to enable) |

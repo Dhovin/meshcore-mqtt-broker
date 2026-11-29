@@ -11,6 +11,11 @@
 #
 # Run from the repository root:
 #   docker compose -f docs/load_balancing/docker-compose.scale.yml up -d --build
+#
+# Optional JSON config: mount a shared read-only config file into each broker
+# (e.g. - ../../config.json:/etc/meshcore/config.json:ro), set
+# CONFIG_FILE=/etc/meshcore/config.json, and omit scale.instanceId in JSON so
+# each container's SCALE_INSTANCE_ID override applies.
 
 x-broker-base: &broker-base
   build:

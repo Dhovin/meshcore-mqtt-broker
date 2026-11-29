@@ -26,6 +26,7 @@ ENV NODE_ENV=production \
     PUID=1000 \
     PGID=1000 \
     LOG_LEVEL=info \
+    CONFIG_FILE="" \
     MQTT_WS_PORT=8883 \
     ENABLE_TCP_MQTT=false \
     MQTT_TCP_PORT=1883 \

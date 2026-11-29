@@ -88,7 +88,7 @@ Note: In your firewall settings (whether on the server or part of your network),
    nano .env
    ```
    
-   Update the primary settings in `.env` (keep the remaining `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` and `ABUSE_*` variables from `.env.example` intact, and ensure `ABUSE_PERSISTENCE_PATH` points to a writable directory):
+   Update the primary settings in `.env` (or provide a JSON file via `CONFIG_FILE=/path/to/config.json` — see `config.example.json`):
    
    ```bash
    MQTT_WS_PORT=8883
@@ -201,7 +201,7 @@ MQTT_HOST=0.0.0.0
 AUTH_EXPECTED_AUDIENCE=mqtt.yourdomain.com
 ```
 
-The `AUTH_EXPECTED_AUDIENCE` setting ensures that JWT tokens must specify the correct audience claim to connect. This prevents tokens intended for one broker from being used on another.
+The `AUTH_EXPECTED_AUDIENCE` setting is optional (omitting or leaving it empty skips audience validation), but setting it is recommended for public Cloudflare Tunnel endpoints so JWT tokens intended for one broker cannot be reused on another.
 
 ## Part 3: Connect Clients
 
@@ -251,11 +251,12 @@ See the main README for client connection examples.
 - Confirm the `origin_id` in your JSON message matches your authenticated public key
 - Verify your topic format is correct: `meshcore/{IATA_CODE}/{PUBLIC_KEY}/{subtopic}`
 - Check that your IATA code is a valid 3-letter uppercase airport code (or `"test"` for testing; `"XXX"` is rejected)
+- If `ALLOWED_REGIONS` is set on the broker, confirm your region code (including `test`) is included in `ALLOWED_REGIONS`
 - Ensure you are not attempting to publish directly to `/internal` (which is reserved for broker-generated telemetry)
 
 ## Multiple Regions
 
-You can set up multiple tunnel endpoints for different regions:
+You can set up multiple tunnel endpoints for different regions (and optionally restrict each broker to its local IATA codes via `ALLOWED_REGIONS`):
 
 ```
 mqtt-us.yourdomain.com  -> US broker
