@@ -1,0 +1,90 @@
+# Multi-instance (clustered) deployment template for MeshCore MQTT Broker.
+#
+# Adapted from (MIT License):
+# - https://github.com/michaelhart/meshcore-mqtt-broker/pull/8 (@nwithan8)
+# - https://github.com/EU-Meshcore-Analyzer/meshcore-mqtt-broker (commit 8c20861)
+#
+# Three broker instances share MQTT pub/sub fan-out and retained/subscription state
+# via Redis (mqemitter-redis + aedes-persistence-redis) behind an nginx WebSocket load
+# balancer. Each instance keeps its own /data volume so SQLite abuse-detection DBs
+# and peer identities do not collide across containers.
+#
+# Run from the repository root:
+#   docker compose -f docs/load_balancing/docker-compose.scale.yml up -d --build
+
+x-broker-base: &broker-base
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  env_file:
+    - path: ../../.env
+      required: false
+  environment: &broker-scale-env
+    ENABLE_SCALE: "true"
+    SCALE_REDIS_HOST: meshcore-mqtt-broker-redis
+    SCALE_REDIS_PORT: "6379"
+    SCALE_REDIS_DB: "0"
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  broker_1:
+    <<: *broker-base
+    container_name: meshcore-broker-1
+    environment:
+      <<: *broker-scale-env
+      SCALE_INSTANCE_ID: "1"
+    volumes:
+      - broker_1_data:/data
+
+  broker_2:
+    <<: *broker-base
+    container_name: meshcore-broker-2
+    environment:
+      <<: *broker-scale-env
+      SCALE_INSTANCE_ID: "2"
+    volumes:
+      - broker_2_data:/data
+
+  broker_3:
+    <<: *broker-base
+    container_name: meshcore-broker-3
+    environment:
+      <<: *broker-scale-env
+      SCALE_INSTANCE_ID: "3"
+    volumes:
+      - broker_3_data:/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: meshcore-mqtt-broker-redis
+    hostname: meshcore-mqtt-broker-redis
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  nginx:
+    image: nginx:alpine
+    container_name: meshcore-mqtt-broker-lb
+    restart: unless-stopped
+    ports:
+      - "${MQTT_WS_PORT:-8883}:8883"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - broker_1
+      - broker_2
+      - broker_3
+
+volumes:
+  broker_1_data:
+  broker_2_data:
+  broker_3_data:
+  redis_data:

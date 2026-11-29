@@ -10,6 +10,8 @@ A WebSocket-based MQTT broker with MeshCore Ed25519 public key authentication, r
 - **Optional TCP MQTT**: Standard raw MQTT on port `1883` for Mosquitto bridges or internal forwarders
 - **Public Key Authentication**: Ed25519 JWT authentication for publishers using MeshCore public keys (`v1_{PUBLIC_KEY}`)
 - **Role-Based Subscribers**: Configurable accounts (Admin, Full Access, Limited, Peer) with timing-safe password verification and per-account concurrent connection limits
+- **IATA Region Filtering & Optional Per-IATA Cap**: Optional `ALLOWED_REGIONS` allowlist enforced at ingestion for both direct publishers (disconnects disallowed) and inbound Role 4 / peer links (silently drops disallowed, including filterable `test`), plus optional per-IATA concurrent publisher caps (`REGION_ENFORCEMENT_ENABLED`)
+- **Multi-Instance Redis Clustering**: Opt-in horizontal scaling via `ENABLE_SCALE=true` (`mqemitter-redis` + `aedes-persistence-redis`) with a ready-to-adapt nginx + Redis Compose template in [`docs/load_balancing/`](docs/load_balancing/)
 - **Multi-Peer Origin-Only Forwarding**: Connect brokers in multi-peer topologies (e.g., `Broker A -> B & C`, `Broker C -> B`) using Ed25519 JWTs (`AUTHORIZED_PEERS`) or Role 4 credentials; brokers forward **only** local observer data and never re-forward peer-received data, with cross-path packet deduplication
 - **Remote Serial Access**: Bidirectional support for admin-issued `/serial/commands` and publisher-signed `/serial/responses`
 - **Rich `$SYS/broker/#` Telemetry**: Retained JSON & scalar metrics updated every 10 seconds for Role 1 (`admin`) subscribers in **MQTT Explorer** (uptime, memory/CPU, connected publishers by IATA region, subscriber account usage, peer bridge status, rolling 1m/5m traffic rates, blocked IPs, and active violators in temporary mute timeout)
@@ -211,6 +213,8 @@ Examples:
    - Must be a valid 3-letter uppercase IATA international airport code (validated via `airport-utils`, e.g., `SEA`, `PDX`, `BOS`) or `test` for testing.
    - The placeholder `XXX` or any invalid IATA code is rejected and **immediately disconnects the client**.
    - Normalized automatically to uppercase (e.g., `SEA`) or lowercase `test`.
+   - **Region Allowlist (`ALLOWED_REGIONS`)**: When `ALLOWED_REGIONS` is set (comma-separated, case-insensitive), only listed region codes are accepted at ingestion. Direct publishers publishing to a non-allowed region are rejected and **immediately disconnected**; inbound Role 4 / peer-forwarded packets from a non-allowed region are **silently dropped** without disconnecting the peer bridge. The `test` region is also filtered when `ALLOWED_REGIONS` is set (include `test` in `ALLOWED_REGIONS` to permit it).
+   - **Per-IATA Concurrent Publisher Cap (`REGION_ENFORCEMENT_ENABLED`)**: When enabled (`true`), caps concurrent direct publishers per IATA code to `REGION_MAX_CLIENTS_PER_IATA` (default `3`), releasing slots when publishers switch IATAs or disconnect.
 2. **`{PUBLIC_KEY}`**:
    - Must be 64 hexadecimal characters matching the publisher's authenticated public key (normalized to uppercase).
    - Mismatched or malformed public keys in the topic are rejected and **immediately disconnect the client**.
@@ -391,7 +395,16 @@ cp .env.example .env
 | :--- | :---: | :--- | :--- |
 | `MQTT_WS_PORT` | **Yes** | `8883` | Port for the HTTP / WebSocket MQTT listener |
 | `MQTT_HOST` | **Yes** | `0.0.0.0` | Host interface to bind listeners |
-| `AUTH_EXPECTED_AUDIENCE` | **Yes** *(can be empty)* | `""` | Expected `aud` claim in publisher JWT tokens (leave empty to skip audience check) |
+| `AUTH_EXPECTED_AUDIENCE` | No | `""` | Optional expected `aud` claim in publisher JWT tokens (leave empty or omit to skip audience validation) |
+| `ALLOWED_REGIONS` | No | `""` | Optional comma-separated IATA allowlist (case-insensitive). Filters direct publishers (disconnects) and Role 4 / inbound peer traffic (silently drops); `test` is filterable too |
+| `REGION_ENFORCEMENT_ENABLED` | No | `false` | Optional per-IATA concurrent publisher cap (`true` to enable) |
+| `REGION_MAX_CLIENTS_PER_IATA` | No | `3` | Maximum concurrent direct publishers per IATA code when `REGION_ENFORCEMENT_ENABLED=true` |
+| `ENABLE_SCALE` | No | `false` | Enable multi-instance Redis clustering (`mqemitter-redis` + `aedes-persistence-redis`) |
+| `SCALE_REDIS_HOST` | No | `127.0.0.1` | Redis hostname when `ENABLE_SCALE=true` |
+| `SCALE_REDIS_PORT` | No | `6379` | Redis port when `ENABLE_SCALE=true` |
+| `SCALE_REDIS_PASSWORD` | No | `""` | Optional Redis password when `ENABLE_SCALE=true` |
+| `SCALE_REDIS_DB` | No | `0` | Redis database index (`>= 0`) when `ENABLE_SCALE=true` |
+| `SCALE_INSTANCE_ID` | No | `0` | Unique instance identifier used for `MCMQTTBROKER_{id}` in clustered mode |
 | `ENABLE_TCP_MQTT` | No | `false` | Set to `true` to enable the plain TCP MQTT listener |
 | `MQTT_TCP_PORT` | No | `1883` | Port for the optional plain TCP MQTT listener |
 | `HTTP_REDIRECT_URL` | No | `""` | Optional URL to redirect (`302`) non-WebSocket HTTP requests (except `/health` & `/healthz`) |
@@ -495,6 +508,37 @@ npm start
 # Or run in development watch mode (via tsx watch):
 npm run dev
 ```
+
+---
+
+## Multi-Instance Scaling (Redis Clustering)
+
+For higher throughput or high availability, multiple broker instances can share MQTT pub/sub fan-out (`mqemitter-redis`) and retained messages/subscriptions (`aedes-persistence-redis`) through a shared Redis instance behind a load balancer:
+
+```bash
+ENABLE_SCALE=true
+SCALE_REDIS_HOST=meshcore-mqtt-broker-redis
+SCALE_REDIS_PORT=6379
+SCALE_REDIS_DB=0
+SCALE_INSTANCE_ID=1   # unique per broker instance
+```
+
+- When `ENABLE_SCALE=false` (the default), the broker runs as a single in-memory instance and no Redis server is needed.
+- A ready-to-adapt clustering template (three broker instances + Redis + nginx `ip_hash` WebSocket load balancer) is provided in [`docs/load_balancing/`](docs/load_balancing/).
+- **Important Notes for Clustered Deployments**:
+  - Give each broker instance its own `/data` volume (`broker_1_data`, `broker_2_data`, `broker_3_data`) so SQLite abuse-detection databases and peer identities do not collide.
+  - Per-IP connection rate limiting (`RateLimiter`) and optional per-IATA connection caps (`IataLimiter`) remain per-instance in memory.
+
+---
+
+## Acknowledgments
+
+This project builds upon [michaelhart/meshcore-mqtt-broker](https://github.com/michaelhart/meshcore-mqtt-broker) (MIT License) and incorporates community contributions and adaptations (all MIT-licensed):
+- Optional `AUTH_EXPECTED_AUDIENCE` validation — [michaelhart/meshcore-mqtt-broker#2](https://github.com/michaelhart/meshcore-mqtt-broker/pull/2) (`@robekl`)
+- IATA region allowlist (`ALLOWED_REGIONS`) — [michaelhart/meshcore-mqtt-broker#3](https://github.com/michaelhart/meshcore-mqtt-broker/pull/3) (`@emuehlstein`) & [michaelhart/meshcore-mqtt-broker#7](https://github.com/michaelhart/meshcore-mqtt-broker/pull/7) (`@nwithan8`)
+- Per-IATA publisher connection limiter — [michaelhart/meshcore-mqtt-broker#4](https://github.com/michaelhart/meshcore-mqtt-broker/pull/4) (`@sefator`)
+- Multi-instance Redis clustering (`ENABLE_SCALE`) — [michaelhart/meshcore-mqtt-broker#8](https://github.com/michaelhart/meshcore-mqtt-broker/pull/8) (`@nwithan8`)
+- Integrated region filter, region limiter, and Redis clustering refinements — [EU-Meshcore-Analyzer/meshcore-mqtt-broker](https://github.com/EU-Meshcore-Analyzer/meshcore-mqtt-broker)
 
 ---
 

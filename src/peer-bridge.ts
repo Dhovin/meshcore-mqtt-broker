@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { PeerConfig, PeerTarget } from './config.js';
 import { PeerKeyPair, createPeerJwt } from './peer-crypto.js';
 import { isClientTopic, validateClientTopic, validateClientPayload } from './client-topic.js';
+import { isRegionAllowed } from './region-filter.js';
 
 export interface QueueItem {
   topic: string;
@@ -126,7 +127,7 @@ export function validatePeerPacket(
   topic: string,
   payload: Buffer | string,
   isValidIata: (code: string) => boolean = () => true,
-  options?: { allowClientTopics?: boolean; maxRawPacketBytes?: number }
+  options?: { allowClientTopics?: boolean; maxRawPacketBytes?: number; allowedRegions?: ReadonlySet<string> | null }
 ): PeerValidationResult {
   if (!topic || !topic.startsWith('meshcore/')) {
     return { valid: false, error: 'Peer publish must start with meshcore/' };
@@ -182,6 +183,13 @@ export function validatePeerPacket(
     if (!iataRegex.test(upperLocation) || !isValidIata(upperLocation)) {
       return { valid: false, error: 'Location must be a valid IATA international airport code or "test"' };
     }
+  }
+
+  if (options?.allowedRegions && !isRegionAllowed(locationCode, options.allowedRegions)) {
+    return {
+      valid: false,
+      error: `Region ${isTestRegion ? 'test' : upperLocation} is not allowed on this broker`,
+    };
   }
 
   const topicPublicKey = topicParts[2].trim().toUpperCase();

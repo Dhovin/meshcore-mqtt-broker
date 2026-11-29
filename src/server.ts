@@ -1,4 +1,4 @@
-import Aedes from 'aedes';
+import { Aedes } from 'aedes';
 import { createServer } from 'http';
 import { createServer as createTcpServer } from 'net';
 import { WebSocketServer } from 'ws';
@@ -11,12 +11,22 @@ import { getAirportInfo } from 'airport-utils';
 import { RateLimiter } from './rate-limiter.js';
 import { getClientIP } from './ip-utils.js';
 import { AbuseDetector } from './abuse-detector.js';
-import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig, loadPeerConfig, loadClientTopicConfig } from './config.js';
+import {
+  loadMqttConfig,
+  loadAbuseConfig,
+  loadSubscriberConfig,
+  loadPeerConfig,
+  loadClientTopicConfig,
+  loadRegionConfig,
+  loadScaleConfig,
+} from './config.js';
 import { timingSafeCompare } from './crypto-utils.js';
 import { MqttStreamValidator } from './mqtt-packet-validator.js';
 import { SysMetricsCollector, SubscriberAccountMeta } from './sys-metrics.js';
 import { PeerBridgeManager, validatePeerPacket } from './peer-bridge.js';
 import { loadOrCreatePeerIdentity, PeerKeyPair } from './peer-crypto.js';
+import { isRegionAllowed } from './region-filter.js';
+import { IataLimiter } from './region-limiter.js';
 import {
   ClientRateLimiter,
   isClientTopic,
@@ -40,6 +50,8 @@ const abuseConfig = loadAbuseConfig();
 const subscriberConfig = loadSubscriberConfig();
 const peerConfig = loadPeerConfig();
 const clientTopicConfig = loadClientTopicConfig();
+const regionConfig = loadRegionConfig();
+const scaleConfig = loadScaleConfig();
 const isDebug = mqttConfig.logLevel === 'debug';
 
 const WS_PORT = mqttConfig.wsPort;
@@ -47,6 +59,7 @@ const TCP_PORT = mqttConfig.tcpPort;
 const ENABLE_TCP = mqttConfig.enableTcp;
 const HOST = mqttConfig.host;
 const EXPECTED_AUDIENCE = mqttConfig.expectedAudience;
+const ALLOWED_REGIONS = mqttConfig.allowedRegions;
 const HTTP_REDIRECT_URL = mqttConfig.httpRedirectUrl;
 
 // Always initialize the broker's Ed25519 peer identity on startup (persisted in /data/peer-identity.json)
@@ -195,8 +208,48 @@ if (subscriberUsers.size === 0) {
   console.log(`[CONFIG] Default max connections per subscriber: ${subscriberConfig.defaultMaxConnections}`);
 }
 
-// Create Aedes MQTT broker with fixed 'broker' ID so built-in $SYS topics group cleanly under $SYS/broker/...
-const aedes = new Aedes({ id: 'broker' });
+// Optional multi-instance scaling: back the broker's message emitter and persistence
+// with Redis so state syncs across instances (opt-in via ENABLE_SCALE).
+// Adapted from michaelhart/meshcore-mqtt-broker#8 (@nwithan8) and EU-Meshcore-Analyzer/meshcore-mqtt-broker.
+async function loadRedisModule(moduleName: string, options: Record<string, unknown>): Promise<any> {
+  const imported = await import(moduleName);
+  const factory = typeof imported.default === 'function' ? imported.default : imported;
+  return factory(options);
+}
+
+let mqemitter: any = undefined;
+let persistence: any = undefined;
+if (scaleConfig.enableScale) {
+  const redisOptions: Record<string, unknown> = {
+    host: scaleConfig.redisHost,
+    port: scaleConfig.redisPort,
+    db: scaleConfig.redisDb,
+    ...(scaleConfig.redisPassword ? { password: scaleConfig.redisPassword } : {}),
+  };
+  mqemitter = await loadRedisModule('mqemitter-redis', redisOptions);
+  persistence = await loadRedisModule('aedes-persistence-redis', redisOptions);
+  mqemitter?.state?.on?.('error', (err: any) => {
+    console.error(`[SCALE] mqemitter-redis error: ${err?.message || err}`);
+  });
+  mqemitter?.on?.('error', (err: any) => {
+    console.error(`[SCALE] mqemitter-redis emitter error: ${err?.message || err}`);
+  });
+  console.log(
+    `[SCALE] Clustering enabled via Redis at ${scaleConfig.redisHost}:${scaleConfig.redisPort}/${scaleConfig.redisDb} (instance: ${scaleConfig.instanceId})`
+  );
+} else {
+  console.log('[SCALE] Clustering disabled (single instance)');
+}
+
+// Create Aedes MQTT broker (async factory in aedes 1.x; keep 'broker' ID in single-instance mode for $SYS/broker/...)
+const brokerId = scaleConfig.enableScale ? `MCMQTTBROKER_${scaleConfig.instanceId}` : 'broker';
+const brokerOptions: any = { id: brokerId };
+if (mqemitter) brokerOptions.mq = mqemitter;
+if (persistence) brokerOptions.persistence = persistence;
+const aedes = await Aedes.createBroker(brokerOptions);
+
+// Optional per-IATA concurrent publisher connection limiter (REGION_ENFORCEMENT_ENABLED)
+const regionLimiter = new IataLimiter(regionConfig);
 
 // Rate limiting for failed connections
 const rateLimiter = new RateLimiter(60000, 10, 300000);
@@ -835,10 +888,11 @@ aedes.authenticate = async (client, username, password, callback) => {
     }
     
     console.log(`[O:${shortKey}] [AUTH] ✓ Publisher authenticated${tokenPayload.aud ? ` [aud: ${tokenPayload.aud}]` : ''}`);
-    // Store the public key and client type with the client for later use
+    // Store the public key, client type, and unique session token with the client for later use
     (client as any).publicKey = publicKey;
     (client as any).tokenPayload = tokenPayload;
     (client as any).clientType = ClientType.PUBLISHER;
+    (client as any)._connToken = `pub_${++connectionSeq}`;
     
     // Mark stream as authenticated
     if (stream && stream.clientIP) {
@@ -972,6 +1026,7 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
     const validation = validatePeerPacket(packet.topic, packet.payload, isValidIATACode, {
       allowClientTopics: clientTopicConfig.enabled && clientTopicConfig.peerForwardEnabled,
       maxRawPacketBytes: abuseConfig.maxPacketSize,
+      allowedRegions: ALLOWED_REGIONS,
     });
     if (!validation.valid) {
       if (isDebug) {
@@ -1136,6 +1191,17 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
         return;
       }
     }
+
+    // Enforce optional region allowlist (ALLOWED_REGIONS).
+    // "test" is also filterable so operators can test the filter directly.
+    if (!isRegionAllowed(locationCode, ALLOWED_REGIONS)) {
+      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (region "${locationCode}" not in ALLOWED_REGIONS)`);
+      console.log(`${logPrefix} [DISCONNECT] Closing client - Region "${locationCode}" not allowed on this broker (allowed: ${Array.from(ALLOWED_REGIONS!).join(', ')})`);
+      sysMetrics.recordUnauthorizedPublish();
+      callback(new Error(`Region ${locationCode} is not allowed on this broker`));
+      client.close();
+      return;
+    }
     
     // Validate public key in topic (required - topicParts[2])
     const topicPublicKey = topicParts[2].trim().toUpperCase();
@@ -1193,6 +1259,28 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
         console.log(`${logPrefix} [AUTHZ] Normalized topic: ${packet.topic} -> ${normalizedTopic}`);
       }
       packet.topic = normalizedTopic;
+    }
+
+    // Optional per-IATA concurrent publisher connection cap (REGION_ENFORCEMENT_ENABLED)
+    if (regionConfig.enabled) {
+      const connToken = (client as any)._connToken || client.id;
+      const registeredIata = (client as any).registeredIata as string | undefined;
+      if (registeredIata !== normalizedLocation) {
+        if (registeredIata) {
+          regionLimiter.remove(registeredIata, clientPublicKey, connToken);
+        }
+        if (!regionLimiter.register(normalizedLocation, clientPublicKey, connToken)) {
+          console.log(`${logPrefix} [IATA] ✗ Publish denied -> ${packet.topic} (IATA ${normalizedLocation} at capacity ${regionConfig.maxClientsPerIata})`);
+          console.log(`${logPrefix} [DISCONNECT] Closing client - IATA ${normalizedLocation} at full capacity`);
+          (client as any).registeredIata = undefined;
+          sysMetrics.recordUnauthorizedPublish();
+          callback(new Error(`IATA ${normalizedLocation} is at full capacity`));
+          client.close();
+          return;
+        }
+        (client as any).registeredIata = normalizedLocation;
+        console.log(`${logPrefix} [IATA] ✓ Registered to ${normalizedLocation} (${regionLimiter.count(normalizedLocation)}/${regionConfig.maxClientsPerIata})`);
+      }
     }
 
     // Special handling for serial/responses - payload is a JWT string, not JSON
@@ -1600,6 +1688,15 @@ aedes.on('clientDisconnect', (client) => {
         }
       }
     }
+
+    // Release per-IATA concurrent publisher slot if held
+    const registeredIata = (client as any).registeredIata as string | undefined;
+    const pubKey = (client as any).publicKey as string | undefined;
+    if (registeredIata && pubKey) {
+      regionLimiter.remove(registeredIata, pubKey, connToken);
+      (client as any).registeredIata = undefined;
+      console.log(`${logPrefix} [IATA] Released ${registeredIata} (${regionLimiter.count(registeredIata)}/${regionConfig.maxClientsPerIata} remaining)`);
+    }
   }
 });
 
@@ -1929,7 +2026,7 @@ if (ENABLE_TCP) {
 sysMetrics.start();
 
 httpServer.listen(WS_PORT, HOST, () => {
-  const aedesVer = (aedes as any).version || '0.51.3';
+  const aedesVer = (aedes as any).version || '1.2.0';
   const bannerTitle = `MeshCore MQTT Broker v${brokerVersion}`.padEnd(51, ' ');
   console.log('╔════════════════════════════════════════════════════════════╗');
   console.log(`║         ${bannerTitle}║`);
@@ -1952,6 +2049,23 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log(`$SYS Telemetry Interval:    ${mqttConfig.sysIntervalMs}ms (Admin-only, retained)`);
   console.log(`Log Level:                  ${mqttConfig.logLevel}`);
   console.log(
+    `Allowed Regions:            ${
+      ALLOWED_REGIONS ? Array.from(ALLOWED_REGIONS).join(', ') : 'All valid IATA codes + test'
+    }`
+  );
+  console.log(
+    `Per-IATA Publisher Cap:     ${
+      regionConfig.enabled ? `Enabled (max ${regionConfig.maxClientsPerIata} per IATA)` : 'Disabled (REGION_ENFORCEMENT_ENABLED=false)'
+    }`
+  );
+  console.log(
+    `Redis Clustering:           ${
+      scaleConfig.enableScale
+        ? `Enabled (${scaleConfig.redisHost}:${scaleConfig.redisPort}/${scaleConfig.redisDb}, instance ${scaleConfig.instanceId})`
+        : 'Disabled (single instance)'
+    }`
+  );
+  console.log(
     `Client Topics (CoreDrive):  ${
       clientTopicConfig.enabled ? 'Enabled (meshcore/client/*)' : 'Disabled (ENABLE_CLIENT_TOPICS=false)'
     }`
@@ -1968,6 +2082,8 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log('       - origin_id must match authenticated public key');
   if (EXPECTED_AUDIENCE) {
     console.log(`       - Token audience must be: ${EXPECTED_AUDIENCE}`);
+  } else {
+    console.log('       - Token audience validation: skipped (AUTH_EXPECTED_AUDIENCE not set)');
   }
   console.log('');
   console.log('  3. Peer Broker Interconnect (Origin-Only Forwarding):');

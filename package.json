@@ -23,9 +23,11 @@
   "license": "MIT",
   "dependencies": {
     "@michaelhart/meshcore-decoder": "^0.3.0",
-    "aedes": "^0.51.3",
+    "aedes": "^1.2.0",
+    "aedes-persistence-redis": "^11.2.2",
     "airport-utils": "^1.5.5",
     "dotenv": "^17.4.2",
+    "mqemitter-redis": "^7.2.0",
     "mqtt-packet": "^9.0.2",
     "tsx": "^4.23.15",
     "ws": "^8.22.0"

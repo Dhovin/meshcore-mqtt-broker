@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { Duplex } from 'stream';
-import Aedes from 'aedes';
+import { Aedes } from 'aedes';
 import { timingSafeCompare } from '../src/crypto-utils.js';
 import { RateLimiter } from '../src/rate-limiter.js';
 import { MqttStreamValidator } from '../src/mqtt-packet-validator.js';
@@ -366,14 +366,14 @@ describe('AbuseDetector: Built-in node:sqlite Persistence & Summary Telemetry', 
 });
 
 describe('$SYS Telemetry: SysMetricsCollector', () => {
-  it('formats uptime and publishes deduplicated retained $SYS/broker/# topics', () => {
+  it('formats uptime and publishes deduplicated retained $SYS/broker/# topics', async () => {
     assert.strictEqual(SysMetricsCollector.formatUptime(45), '45s');
     assert.strictEqual(SysMetricsCollector.formatUptime(3665), '1h 1m 5s');
     assert.strictEqual(SysMetricsCollector.formatUptime(90061), '1d 1h 1m 1s');
 
     const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-sys-test-'));
     const dbPath = join(tempDir, 'abuse.db');
-    const aedes = new Aedes({ id: 'broker' });
+    const aedes = await Aedes.createBroker({ id: 'broker' });
     const limiter = new RateLimiter(60000, 5, 300000, 100, 0);
     const detector = new AbuseDetector({
       duplicateWindowSize: 100,
@@ -436,6 +436,12 @@ describe('$SYS Telemetry: SysMetricsCollector', () => {
 
       collector.publishSnapshot();
 
+      // aedes@1.2.0 storeRetained/publish pipeline completes asynchronously via Promises
+      const deadline = Date.now() + 1000;
+      while (!publishedTopics.has('$SYS/broker/security/abuse_detector/silenced_total') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
       assert.ok(publishedTopics.has('$SYS/broker/summary'));
       assert.ok(publishedTopics.has('$SYS/broker/system'));
       assert.ok(publishedTopics.has('$SYS/broker/clients'));
@@ -457,7 +463,7 @@ describe('$SYS Telemetry: SysMetricsCollector', () => {
       collector.stop();
       limiter.destroy();
       detector.shutdown();
-      aedes.close();
+      await new Promise<void>((resolve) => aedes.close(() => resolve()));
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

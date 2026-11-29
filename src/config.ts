@@ -1,6 +1,8 @@
 import { config as dotenvConfig } from 'dotenv';
 import { AbuseConfig } from './abuse-detector.js';
 import { ClientTopicConfig, parseAllowedClientPubkeys } from './client-topic.js';
+import { parseAllowedRegions } from './region-filter.js';
+import { IataLimiterConfig } from './region-limiter.js';
 
 // Load environment variables
 dotenvConfig();
@@ -23,7 +25,6 @@ export function loadMqttConfig() {
   validateRequiredEnvVars([
     'MQTT_WS_PORT',
     'MQTT_HOST',
-    'AUTH_EXPECTED_AUDIENCE',
   ]);
 
   const rawLogLevel = (process.env.LOG_LEVEL || 'info').trim().toLowerCase();
@@ -37,7 +38,10 @@ export function loadMqttConfig() {
     tcpPort: parseInt(process.env.MQTT_TCP_PORT || '1883', 10),
     enableTcp: process.env.ENABLE_TCP_MQTT === 'true',
     host: process.env.MQTT_HOST!,
-    expectedAudience: process.env.AUTH_EXPECTED_AUDIENCE!,
+    // Optional: when empty/unset, JWT audience validation is skipped (michaelhart/meshcore-mqtt-broker#2, EU-Meshcore-Analyzer)
+    expectedAudience: (process.env.AUTH_EXPECTED_AUDIENCE || '').trim(),
+    // Optional: when null, all valid IATA regions (and "test") are permitted (PR #3/#7, EU-Meshcore-Analyzer)
+    allowedRegions: parseAllowedRegions(process.env.ALLOWED_REGIONS),
     httpRedirectUrl: process.env.HTTP_REDIRECT_URL ? process.env.HTTP_REDIRECT_URL.trim() : '',
     maxPacketBytes: parseInt(process.env.MQTT_MAX_PACKET_BYTES || '65536', 10),
     sysIntervalMs: parseInt(process.env.MQTT_SYS_INTERVAL_MS || '10000', 10),
@@ -126,11 +130,47 @@ function parsePositiveIntEnv(name: string, defaultValue: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
 }
 
+function parseNonNegativeIntEnv(name: string, defaultValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultValue;
+}
+
 function parsePositiveFloatEnv(name: string, defaultValue: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === '') return defaultValue;
   const parsed = parseFloat(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
+}
+
+// Optional per-IATA concurrent publisher connection limiter (PR #4, EU-Meshcore-Analyzer)
+export function loadRegionConfig(): IataLimiterConfig {
+  return {
+    enabled: process.env.REGION_ENFORCEMENT_ENABLED === 'true',
+    maxClientsPerIata: parsePositiveIntEnv('REGION_MAX_CLIENTS_PER_IATA', 3),
+  };
+}
+
+export interface ScaleConfig {
+  enableScale: boolean;
+  redisHost: string;
+  redisPort: number;
+  redisPassword?: string;
+  redisDb: number;
+  instanceId: string;
+}
+
+// Optional multi-instance Redis clustering configuration (PR #8, EU-Meshcore-Analyzer)
+export function loadScaleConfig(): ScaleConfig {
+  return {
+    enableScale: process.env.ENABLE_SCALE === 'true',
+    redisHost: (process.env.SCALE_REDIS_HOST || '127.0.0.1').trim(),
+    redisPort: parsePositiveIntEnv('SCALE_REDIS_PORT', 6379),
+    redisPassword: process.env.SCALE_REDIS_PASSWORD || undefined,
+    redisDb: parseNonNegativeIntEnv('SCALE_REDIS_DB', 0),
+    instanceId: (process.env.SCALE_INSTANCE_ID || '0').trim() || '0',
+  };
 }
 
 // Load optional CoreDrive / CoreScope client topic configuration (fail-closed by default)

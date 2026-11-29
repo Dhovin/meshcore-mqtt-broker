@@ -4,6 +4,7 @@ dist/
 *.log
 .DS_Store
 data/
+redis/
 *.db
 *.db-shm
 *.db-wal

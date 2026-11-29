@@ -1,4 +1,4 @@
-import type Aedes from 'aedes';
+import type { Aedes } from 'aedes';
 import { performance } from 'node:perf_hooks';
 import type { RateLimiter } from './rate-limiter.js';
 import type { AbuseDetector } from './abuse-detector.js';
@@ -137,7 +137,7 @@ export class SysMetricsCollector {
     this.startedAtMs = Date.now();
     this.startedAtIso = new Date(this.startedAtMs).toISOString();
 
-    const aedesVersion = (this.aedes as any).version || '0.51.3';
+    const aedesVersion = (this.aedes as any).version || '1.2.0';
     this.versionString = `meshcore-mqtt-broker v${options.brokerVersion} (aedes ${aedesVersion}, node ${process.version})`;
   }
 
