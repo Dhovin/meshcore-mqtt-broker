@@ -12,7 +12,7 @@ import { RateLimiter } from './rate-limiter.js';
 import { getClientIP } from './ip-utils.js';
 import { AbuseDetector } from './abuse-detector.js';
 import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig, loadPeerConfig, loadClientTopicConfig } from './config.js';
-import { timingSafeCompare } from './crypto-utils.js';
+import { timingSafeCompare, validateJwtTokenLifetime } from './crypto-utils.js';
 import { MqttStreamValidator } from './mqtt-packet-validator.js';
 import { SysMetricsCollector, SubscriberAccountMeta } from './sys-metrics.js';
 import { PeerBridgeManager, validatePeerPacket } from './peer-bridge.js';
@@ -120,6 +120,9 @@ const subscriberMaxConnections = new Map<string, number>();
 // Track active connections per subscriber username using unique per-connection tokens
 const subscriberActiveConnections = new Map<string, Set<string>>();
 const subscriberAccountsMeta = new Map<string, SubscriberAccountMeta>();
+// Track active JWT publisher connections per public key and (when enabled) per client IP
+const publisherActiveConnectionsByKey = new Map<string, Set<string>>();
+const publisherActiveConnectionsByIP = new Map<string, Set<string>>();
 let connectionSeq = 0;
 
 let subscriberIndex = 1;
@@ -875,6 +878,30 @@ function releaseClientConnectionSlot(client: any): void {
       const maxConn = subscriberMaxConnections.get(username) || subscriberConfig.defaultMaxConnections;
       console.log(`${logPrefix} [CLIENT] Connection removed (${username}, connections: ${activeConns.size}/${maxConn})`);
     }
+  } else if (clientType === ClientType.PUBLISHER) {
+    const pubKey = client.publicKey ? String(client.publicKey).toUpperCase() : '';
+    if (pubKey) {
+      const activeKeyConns = publisherActiveConnectionsByKey.get(pubKey);
+      if (activeKeyConns && activeKeyConns.delete(connToken)) {
+        if (activeKeyConns.size === 0) {
+          publisherActiveConnectionsByKey.delete(pubKey);
+        }
+        if (isDebug && mqttConfig.publisherMaxConnectionsPerKey > 0) {
+          console.log(
+            `${logPrefix} [CLIENT] Publisher connection removed (connections: ${activeKeyConns.size}/${mqttConfig.publisherMaxConnectionsPerKey})`
+          );
+        }
+      }
+    }
+    const connIP = client._connIP;
+    if (connIP) {
+      const activeIpConns = publisherActiveConnectionsByIP.get(connIP);
+      if (activeIpConns && activeIpConns.delete(connToken)) {
+        if (activeIpConns.size === 0) {
+          publisherActiveConnectionsByIP.delete(connIP);
+        }
+      }
+    }
   }
 }
 
@@ -1070,6 +1097,17 @@ aedes.authenticate = async (client, username, password, callback) => {
       return;
     }
 
+    // Optional broker-side maximum JWT age enforcement for publishers (peer brokers exempted above)
+    if (mqttConfig.authMaxTokenAgeSeconds > 0) {
+      const lifetimeCheck = validateJwtTokenLifetime(tokenPayload, mqttConfig.authMaxTokenAgeSeconds);
+      if (!lifetimeCheck.valid) {
+        console.log(`[O:${shortKey}] [AUTH] ✗ Publisher JWT rejected (${lifetimeCheck.reason})`);
+        sysMetrics.recordAuthFailure();
+        callback(null, false);
+        return;
+      }
+    }
+
     const existingPub = (aedes as any).clients?.[client.id];
     if (
       existingPub &&
@@ -1095,23 +1133,93 @@ aedes.authenticate = async (client, username, password, callback) => {
       callback(null, false);
       return;
     }
-    
+
+    if ((client as any).closed || stream?.destroyed || stream?.readableEnded) {
+      callback(null, false);
+      return;
+    }
+
+    // Enforce concurrent session caps per publisher public key and (optionally) per client IP.
+    // Same-key same-clientId reconnects replace the displaced session and do not double-count.
+    const clientIP = stream?.clientIP;
+    const isSameKeyReplacement = Boolean(
+      existingPub &&
+      existingPub !== client &&
+      !existingPub.closed &&
+      existingPub.clientType === ClientType.PUBLISHER &&
+      String(existingPub.publicKey || '').toUpperCase() === publicKey &&
+      Boolean((existingPub as any)._connToken)
+    );
+
+    if (mqttConfig.publisherMaxConnectionsPerKey > 0) {
+      const activeKeyConns = publisherActiveConnectionsByKey.get(publicKey);
+      const effectiveKeyCount = activeKeyConns ? activeKeyConns.size - (isSameKeyReplacement ? 1 : 0) : 0;
+      if (effectiveKeyCount >= mqttConfig.publisherMaxConnectionsPerKey) {
+        console.log(
+          `[O:${shortKey}] [AUTH] ✗ Publisher connection limit exceeded (${effectiveKeyCount}/${mqttConfig.publisherMaxConnectionsPerKey} per key)`
+        );
+        sysMetrics.recordAuthFailure();
+        callback(null, false);
+        return;
+      }
+    }
+
+    if (mqttConfig.publisherMaxConnectionsPerIp > 0 && clientIP) {
+      const isSameIpReplacement = isSameKeyReplacement && (existingPub as any)._connIP === clientIP;
+      const activeIpConns = publisherActiveConnectionsByIP.get(clientIP);
+      const effectiveIpCount = activeIpConns ? activeIpConns.size - (isSameIpReplacement ? 1 : 0) : 0;
+      if (effectiveIpCount >= mqttConfig.publisherMaxConnectionsPerIp) {
+        console.log(
+          `[O:${shortKey}] [AUTH] ✗ Publisher per-IP connection limit exceeded (${effectiveIpCount}/${mqttConfig.publisherMaxConnectionsPerIp})`
+        );
+        sysMetrics.recordAuthFailure();
+        callback(null, false);
+        return;
+      }
+    }
+
     console.log(`[O:${shortKey}] [AUTH] ✓ Publisher authenticated${tokenPayload.aud ? ` [aud: ${tokenPayload.aud}]` : ''}`);
     // Store the public key and client type with the client for later use
     (client as any).publicKey = publicKey;
     (client as any).tokenPayload = tokenPayload;
     (client as any).clientType = ClientType.PUBLISHER;
-    
-    // Mark stream as authenticated
-    if (stream && stream.clientIP) {
-      stream.authenticated = true;
+
+    if (mqttConfig.publisherMaxConnectionsPerKey > 0 || mqttConfig.publisherMaxConnectionsPerIp > 0) {
+      const connToken = `${client.id}#${++connectionSeq}`;
+      (client as any)._connToken = connToken;
+
+      if (mqttConfig.publisherMaxConnectionsPerKey > 0) {
+        let activeKeyConns = publisherActiveConnectionsByKey.get(publicKey);
+        if (!activeKeyConns) {
+          activeKeyConns = new Set<string>();
+          publisherActiveConnectionsByKey.set(publicKey, activeKeyConns);
+        }
+        activeKeyConns.add(connToken);
+      }
+
+      if (mqttConfig.publisherMaxConnectionsPerIp > 0 && clientIP) {
+        (client as any)._connIP = clientIP;
+        let activeIpConns = publisherActiveConnectionsByIP.get(clientIP);
+        if (!activeIpConns) {
+          activeIpConns = new Set<string>();
+          publisherActiveConnectionsByIP.set(clientIP, activeIpConns);
+        }
+        activeIpConns.add(connToken);
+      }
+    }
+
+    // Mark stream as authenticated and attach client for cleanup on premature close
+    if (stream) {
+      if (stream.clientIP) {
+        stream.authenticated = true;
+      }
       stream.client = client;
     }
 
     // Initialize abuse detection tracking
-    const clientIP = stream?.clientIP;
     abuseDetector.initializeClient(publicKey, `v1_${publicKey}`, clientIP);
-    
+
+    attachConnectionSlotCleanup(client, stream);
     callback(null, true);
   } catch (error) {
     console.error(`${logPrefix} [AUTH] Error during authentication:`, error);
@@ -2566,6 +2674,18 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log('  2. Publishers (Publish-only):');
   console.log('     Username: v1_{PUBLIC_KEY}');
   console.log('     Password: JWT token signed with Ed25519 private key');
+  console.log(
+    `     Session caps: ${
+      mqttConfig.publisherMaxConnectionsPerKey > 0 ? `${mqttConfig.publisherMaxConnectionsPerKey}/key` : 'unlimited/key'
+    }, ${
+      mqttConfig.publisherMaxConnectionsPerIp > 0 ? `${mqttConfig.publisherMaxConnectionsPerIp}/IP` : 'unlimited/IP'
+    }`
+  );
+  console.log(
+    `     Max JWT token age: ${
+      mqttConfig.authMaxTokenAgeSeconds > 0 ? `${mqttConfig.authMaxTokenAgeSeconds}s (exp required)` : 'unbounded (exp enforced if present)'
+    }`
+  );
   console.log('     Validation:');
   console.log('       - origin_id must match authenticated public key');
   if (EXPECTED_AUDIENCE) {

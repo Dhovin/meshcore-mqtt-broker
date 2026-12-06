@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { Duplex } from 'stream';
 import Aedes from 'aedes';
-import { timingSafeCompare } from '../src/crypto-utils.js';
+import { timingSafeCompare, validateJwtTokenLifetime } from '../src/crypto-utils.js';
 import { RateLimiter } from '../src/rate-limiter.js';
 import { MqttStreamValidator } from '../src/mqtt-packet-validator.js';
 import { AbuseDetector } from '../src/abuse-detector.js';
@@ -611,5 +611,44 @@ describe('Dependencies & End-to-End Compiled Broker (dist/server.js)', () => {
       await new Promise((resolve) => child.once('exit', resolve));
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Security: JWT Lifetime Validation (validateJwtTokenLifetime)', () => {
+  it('allows any payload when maxTokenAgeSeconds <= 0', () => {
+    assert.deepStrictEqual(validateJwtTokenLifetime({}, 0, 1000), { valid: true });
+    assert.deepStrictEqual(validateJwtTokenLifetime({ iat: 100 }, -1, 1000), { valid: true });
+  });
+
+  it('accepts valid tokens within max age and 300s future skew tolerance', () => {
+    const now = 1_700_000_000;
+    assert.deepStrictEqual(
+      validateJwtTokenLifetime({ iat: now - 60, exp: now + 3540 }, 3600, now),
+      { valid: true }
+    );
+    assert.deepStrictEqual(
+      validateJwtTokenLifetime({ iat: now + 120, exp: now + 1920 }, 3600, now),
+      { valid: true }
+    );
+  });
+
+  it('rejects missing claims, exp <= iat, oversized TTL, aged tokens, and excessive future iat', () => {
+    const now = 1_700_000_000;
+
+    // Missing exp
+    assert.strictEqual(validateJwtTokenLifetime({ iat: now }, 3600, now).valid, false);
+    // Missing or invalid iat
+    assert.strictEqual(validateJwtTokenLifetime({ exp: now + 600 }, 3600, now).valid, false);
+    assert.strictEqual(validateJwtTokenLifetime({ iat: 0, exp: now + 600 }, 3600, now).valid, false);
+    // exp <= iat
+    assert.strictEqual(validateJwtTokenLifetime({ iat: now, exp: now }, 3600, now).valid, false);
+    // exp - iat > max
+    assert.strictEqual(validateJwtTokenLifetime({ iat: now, exp: now + 7200 }, 3600, now).valid, false);
+    // now - iat > max
+    assert.strictEqual(validateJwtTokenLifetime({ iat: now - 4000, exp: now + 500 }, 3600, now).valid, false);
+    // now > exp
+    assert.strictEqual(validateJwtTokenLifetime({ iat: now - 1000, exp: now - 10 }, 3600, now).valid, false);
+    // iat > now + 300s future skew
+    assert.strictEqual(validateJwtTokenLifetime({ iat: now + 600, exp: now + 2400 }, 3600, now).valid, false);
   });
 });

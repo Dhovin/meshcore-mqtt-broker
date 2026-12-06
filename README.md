@@ -137,13 +137,21 @@ const password = await createAuthToken(
     publicKey: publicKey,
     aud: 'mqtt.yourdomain.com', // Must match AUTH_EXPECTED_AUDIENCE if set
     iat: Math.floor(Date.now() / 1000),
-    // Optional: add expiration (automatically enforced by verifyAuthToken when present)
-    // exp: Math.floor(Date.now() / 1000) + 3600 // 1 hour
+    // Recommended: include exp (e.g., 3600s / 1 hour for dynamic clients, 86400s / 24h for peers)
+    exp: Math.floor(Date.now() / 1000) + 3600,
   },
   privateKey,
   publicKey
 );
 ```
+
+#### Token Lifetimes, Replay Behavior & Session Caps
+- **MQTT 3.1.1 Bearer Semantics**: Publisher JWTs are presented only on `CONNECT` (always terminate TLS via `wss://` or reverse proxy). Like any bearer token, a JWT can be replayed to open new connections until its `exp` passes. Note that existing open MQTT 3.1.1 sessions do **not** expire mid-connection—`exp` and `AUTH_MAX_TOKEN_AGE_SECONDS` are checked on `CONNECT` / reconnect.
+- **Recommended Token Lifetimes**:
+  - **1 hour (`3600s`)** for interactive/mobile clients (**CoreDrive RX**) and `meshcoretomqtt` observers that mint a fresh JWT on each `CONNECT` / reconnect.
+  - **24 hours (`86400s`, rotated every 12h)** for automated broker-to-broker peer interconnects (`PEER_1`, `PEER_2`, ...).
+  - **Optional Broker Enforcement (`AUTH_MAX_TOKEN_AGE_SECONDS`)**: Defaults to `0` (disabled) so clockless LoRa hardware tokens without `exp` and clients that do not yet re-sign on reconnect are not locked out. When set `> 0` (e.g., `3600` or `86400`), JWT publishers (excluding `AUTHORIZED_PEERS`) must include `exp`, satisfy `exp - iat <= max`, and be within `max` seconds of `iat` (with `300s` max future clock skew).
+- **Concurrent Session Caps**: `PUBLISHER_MAX_CONNECTIONS_PER_KEY` (default `4`) caps concurrent sessions per Ed25519 public key while allowing clean same-`clientId` replacement and brief handoff overlaps (set `0` to disable). Optional `PUBLISHER_MAX_CONNECTIONS_PER_IP` (default `0`, disabled) caps concurrent publisher sessions per client IP; configure `TRUSTED_PROXIES` accurately before enabling behind a reverse proxy so all proxied clients are not counted under the proxy's IP.
 
 ### 2. Subscriber Authentication (Dashboards, Analyzers & Bridges)
 
@@ -247,8 +255,9 @@ meshcore/client/{lowercase_64_hex_pubkey}/{subtopic}
 
 Allowed subtopics: `packets`, `rf`, `regions`, `names`, `uplink`.
 
-#### Authentication
+#### Authentication & Token Lifetimes
 - **Ed25519 JWT (`v1_{UPPERCASE_PUBLIC_KEY}`)**: Clients authenticate exclusively with an Ed25519-signed MeshCore JWT token (no shared passwords or static client accounts). The topic's `{PUBLIC_KEY}` segment and optional payload `origin_id` are bound strictly to the authenticated JWT public key.
+- **Recommended Token Lifetime & Session Caps**: Clients should mint a fresh JWT on each `CONNECT`/reconnect with a `3600s` (1 hour) `exp` (sent over `wss://`). Brokers default to `PUBLISHER_MAX_CONNECTIONS_PER_KEY=4` concurrent sessions per key; operators whose clients consistently re-sign short-lived JWTs can also set `AUTH_MAX_TOKEN_AGE_SECONDS=3600` (or `86400`) to reject long-lived or `exp`-less tokens on `CONNECT`.
 
 #### Security, Privacy & Rate-Limiting Controls
 - **Fail-Closed**: Disabled unless `ENABLE_CLIENT_TOPICS=true`.
@@ -388,6 +397,9 @@ cp .env.example .env
 | `MQTT_WS_PORT` | **Yes** | `8883` | Port for the HTTP / WebSocket MQTT listener |
 | `MQTT_HOST` | **Yes** | `0.0.0.0` | Host interface to bind listeners |
 | `AUTH_EXPECTED_AUDIENCE` | **Yes** *(can be empty)* | `""` | Expected `aud` claim in publisher JWT tokens (leave empty to skip audience check) |
+| `AUTH_MAX_TOKEN_AGE_SECONDS` | No | `0` | Optional max publisher JWT age & TTL (`exp - iat` and `now - iat`) in seconds (`0` = disabled; when `> 0`, requires `exp` on non-peer publishers) |
+| `PUBLISHER_MAX_CONNECTIONS_PER_KEY` | No | `4` | Max concurrent active sessions allowed per Ed25519 publisher public key (`0` = unlimited; same-`clientId` takeovers replace displaced slots) |
+| `PUBLISHER_MAX_CONNECTIONS_PER_IP` | No | `0` | Optional max concurrent JWT publisher sessions per client IP (`0` = disabled; requires accurate `TRUSTED_PROXIES` behind proxies) |
 | `TRUSTED_PROXIES` | No | `""` | Comma-separated proxy IPs/CIDRs trusted to supply `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` (empty = ignore headers, fail-closed) |
 | `ENABLE_TCP_MQTT` | No | `false` | Set to `true` to enable the plain TCP MQTT listener |
 | `MQTT_TCP_PORT` | No | `1883` | Port for the optional plain TCP MQTT listener |

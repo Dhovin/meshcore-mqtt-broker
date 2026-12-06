@@ -23,6 +23,13 @@ export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 export const MAX_LWT_GRACE_MS = 30_000;
 
+function parseNonNegativeIntEnv(name: string, defaultValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultValue;
+}
+
 // Validate and load MQTT configuration
 export function loadMqttConfig() {
   validateRequiredEnvVars([
@@ -74,6 +81,17 @@ export function loadMqttConfig() {
     );
   }
 
+  const publisherMaxConnectionsPerKey = parseNonNegativeIntEnv('PUBLISHER_MAX_CONNECTIONS_PER_KEY', 4);
+  const publisherMaxConnectionsPerIp = parseNonNegativeIntEnv('PUBLISHER_MAX_CONNECTIONS_PER_IP', 0);
+  const authMaxTokenAgeSeconds = parseNonNegativeIntEnv('AUTH_MAX_TOKEN_AGE_SECONDS', 0);
+
+  if (publisherMaxConnectionsPerIp > 0) {
+    console.log(`[CONFIG] Publisher per-IP session cap enabled (maxConnectionsPerIp=${publisherMaxConnectionsPerIp})`);
+  }
+  if (authMaxTokenAgeSeconds > 0) {
+    console.log(`[CONFIG] Publisher max JWT token age enabled (maxAgeSeconds=${authMaxTokenAgeSeconds})`);
+  }
+
   return {
     wsPort: parseInt(process.env.MQTT_WS_PORT!),
     tcpPort: parseInt(process.env.MQTT_TCP_PORT || '1883', 10),
@@ -87,6 +105,9 @@ export function loadMqttConfig() {
     logLevel,
     allowedRegions,
     trustedProxies,
+    publisherMaxConnectionsPerKey,
+    publisherMaxConnectionsPerIp,
+    authMaxTokenAgeSeconds,
   };
 }
 

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import mqttPacket from 'mqtt-packet';
+import { Utils } from '@michaelhart/meshcore-decoder';
 import { derivePeerKeyPair, createPeerJwt } from '../src/peer-crypto.js';
 import {
   ALLOWED_CLIENT_SUBTOPICS,
@@ -1460,6 +1461,200 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       // Slot must still be free (1/1 available) for a legitimate connection
       const legit = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'sub_leak_legit', 'sub_leak', 'pass123');
       clients.push(legit);
+    } finally {
+      for (const c of clients) c.close();
+      proc.kill();
+      await new Promise((r) => proc.once('exit', r));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces PUBLISHER_MAX_CONNECTIONS_PER_KEY, supports same-clientId takeover, and cleans up slots', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-pub-keycap-'));
+    const port = await getFreePort();
+    const keyPair = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+
+    const { proc } = await spawnBroker('pub-keycap', port, 'broker.local', tempDir, {
+      PUBLISHER_MAX_CONNECTIONS_PER_KEY: '2',
+      ENABLE_CLIENT_TOPICS: 'true',
+    });
+
+    const clients: MqttWsClient[] = [];
+    try {
+      const jwt = await createPeerJwt(keyPair, 'broker.local', 3600);
+      const user = `v1_${keyPair.publicKeyHex}`;
+
+      // Open 2 distinct clientId sessions for the same public key -> both succeed
+      const c1 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_slot_1', user, jwt);
+      const c2 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_slot_2', user, jwt);
+      clients.push(c1, c2);
+
+      // 3rd distinct clientId for the same key is rejected
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_slot_3', user, jwt),
+        /CONNACK refused/
+      );
+
+      // Same-clientId same-key replacement succeeds even while at cap (2/2)
+      const c1Replaced = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_slot_1', user, jwt);
+      clients.push(c1Replaced);
+
+      // Disconnecting c2 frees a slot so pub_slot_3 now connects
+      c2.close();
+      await c2.waitForClose(3000);
+      await new Promise((r) => setTimeout(r, 100));
+
+      const c3 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_slot_3', user, jwt);
+      clients.push(c3);
+
+      // Mid-handshake WS termination must not leak publisher slots
+      c3.close();
+      await c3.waitForClose(3000);
+      await new Promise((r) => setTimeout(r, 100));
+
+      for (let i = 0; i < 4; i++) {
+        await new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${port}`, ['mqtt']);
+          ws.on('open', () => {
+            ws.send(
+              mqttPacket.generate({
+                cmd: 'connect',
+                protocolId: 'MQTT',
+                protocolVersion: 4,
+                clean: true,
+                keepalive: 30,
+                clientId: `pub_leak_${i}`,
+                username: user,
+                password: Buffer.from(jwt, 'utf-8'),
+              }),
+              () => {
+                ws.terminate();
+                resolve();
+              }
+            );
+          });
+          ws.on('error', reject);
+        });
+      }
+
+      await new Promise((r) => setTimeout(r, 150));
+      const c4 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_slot_after_leak', user, jwt);
+      clients.push(c4);
+    } finally {
+      for (const c of clients) c.close();
+      proc.kill();
+      await new Promise((r) => proc.once('exit', r));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces optional PUBLISHER_MAX_CONNECTIONS_PER_IP across distinct keys', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-pub-ipcap-'));
+    const port = await getFreePort();
+    const k1 = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const k2 = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const k3 = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+
+    const { proc } = await spawnBroker('pub-ipcap', port, 'broker.local', tempDir, {
+      PUBLISHER_MAX_CONNECTIONS_PER_IP: '2',
+    });
+
+    const clients: MqttWsClient[] = [];
+    try {
+      const c1 = await connectMqttWsClient(
+        `ws://127.0.0.1:${port}`,
+        'ip_pub_1',
+        `v1_${k1.publicKeyHex}`,
+        await createPeerJwt(k1, 'broker.local', 3600)
+      );
+      const c2 = await connectMqttWsClient(
+        `ws://127.0.0.1:${port}`,
+        'ip_pub_2',
+        `v1_${k2.publicKeyHex}`,
+        await createPeerJwt(k2, 'broker.local', 3600)
+      );
+      clients.push(c1, c2);
+
+      const jwt3 = await createPeerJwt(k3, 'broker.local', 3600);
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, 'ip_pub_3', `v1_${k3.publicKeyHex}`, jwt3),
+        /CONNACK refused/
+      );
+
+      c1.close();
+      await c1.waitForClose(3000);
+      await new Promise((r) => setTimeout(r, 100));
+
+      const c3 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'ip_pub_3', `v1_${k3.publicKeyHex}`, jwt3);
+      clients.push(c3);
+    } finally {
+      for (const c of clients) c.close();
+      proc.kill();
+      await new Promise((r) => proc.once('exit', r));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces optional AUTH_MAX_TOKEN_AGE_SECONDS on publishers while exempting AUTHORIZED_PEERS', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-pub-maxage-'));
+    const port = await getFreePort();
+    const pubKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const peerKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+
+    const { proc } = await spawnBroker('pub-maxage', port, 'broker.local', tempDir, {
+      AUTH_MAX_TOKEN_AGE_SECONDS: '3600',
+      AUTHORIZED_PEERS: peerKey.publicKeyHex,
+    });
+
+    const clients: MqttWsClient[] = [];
+    try {
+      const pubUser = `v1_${pubKey.publicKeyHex}`;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // 1. Valid 1800s publisher JWT succeeds
+      const okJwt = await createPeerJwt(pubKey, 'broker.local', 1800);
+      const okClient = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_ok_age', pubUser, okJwt);
+      clients.push(okClient);
+
+      // 2. 7200s publisher JWT exceeds 3600s max age -> rejected
+      const tooLongJwt = await createPeerJwt(pubKey, 'broker.local', 7200);
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_too_long', pubUser, tooLongJwt),
+        /CONNACK refused/
+      );
+
+      // 3. JWT omitting exp -> rejected when AUTH_MAX_TOKEN_AGE_SECONDS > 0
+      const noExpJwt = await Utils.createAuthToken(
+        { aud: 'broker.local', iat: nowSec, publicKey: pubKey.publicKeyHex },
+        pubKey.privateKeyHex,
+        pubKey.publicKeyHex
+      );
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_no_exp', pubUser, noExpJwt),
+        /CONNACK refused/
+      );
+
+      // 4. Far-future iat (> 300s skew) -> rejected even when exp - iat <= 3600
+      const futureIat = nowSec + 7200;
+      const futureIatJwt = await Utils.createAuthToken(
+        { aud: 'broker.local', iat: futureIat, exp: futureIat + 1800, publicKey: pubKey.publicKeyHex },
+        pubKey.privateKeyHex,
+        pubKey.publicKeyHex
+      );
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, 'pub_future_iat', pubUser, futureIatJwt),
+        /CONNACK refused/
+      );
+
+      // 5. Authorized peer broker using standard 24h (86400s) JWT still succeeds
+      const peerJwt = await createPeerJwt(peerKey, 'broker.local', 86400);
+      const peerClient = await connectMqttWsClient(
+        `ws://127.0.0.1:${port}`,
+        'peer_24h_ok',
+        `v1_${peerKey.publicKeyHex}`,
+        peerJwt
+      );
+      clients.push(peerClient);
     } finally {
       for (const c of clients) c.close();
       proc.kill();
