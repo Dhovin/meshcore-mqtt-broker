@@ -43,7 +43,7 @@ export function parseTrustedProxies(raw?: string): TrustedProxyMatcher | null {
     if (entry.includes('/')) {
       const slashParts = entry.split('/');
       if (slashParts.length !== 2 || !/^\d+$/.test(slashParts[1].trim())) {
-        console.warn(`[CONFIG] Warning: Ignoring invalid CIDR entry in TRUSTED_PROXIES: "${entry}"`);
+        console.warn('[CONFIG] Warning: Ignoring invalid CIDR entry in TRUSTED_PROXIES (expected IPv4/prefix or IPv6/prefix)');
         continue;
       }
       const addr = normalizeIP(slashParts[0]);
@@ -56,7 +56,7 @@ export function parseTrustedProxies(raw?: string): TrustedProxyMatcher | null {
         blockList.addSubnet(addr, prefix, 'ipv6');
         count++;
       } else {
-        console.warn(`[CONFIG] Warning: Ignoring invalid CIDR entry in TRUSTED_PROXIES: "${entry}"`);
+        console.warn('[CONFIG] Warning: Ignoring invalid CIDR entry in TRUSTED_PROXIES (invalid IP or prefix length)');
       }
       continue;
     }
@@ -70,7 +70,7 @@ export function parseTrustedProxies(raw?: string): TrustedProxyMatcher | null {
       blockList.addAddress(addr, 'ipv6');
       count++;
     } else {
-      console.warn(`[CONFIG] Warning: Ignoring invalid IP entry in TRUSTED_PROXIES: "${entry}"`);
+      console.warn('[CONFIG] Warning: Ignoring invalid IP entry in TRUSTED_PROXIES (expected valid IPv4/IPv6 address or CIDR)');
     }
   }
 
