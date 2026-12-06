@@ -12,12 +12,14 @@ import { derivePeerKeyPair, createPeerJwt } from '../src/peer-crypto.js';
 import {
   ALLOWED_CLIENT_SUBTOPICS,
   ClientRateLimiter,
+  MAX_CLIENT_PAYLOAD_BYTES,
   isClientTopic,
   isValidClientPubkey,
   parseAllowedClientPubkeys,
   validateClientPayload,
   validateClientTopic,
 } from '../src/client-topic.js';
+import { getClientIP, normalizeIP, parseTrustedProxies } from '../src/ip-utils.js';
 import { isForwardableTopic, validatePeerPacket } from '../src/peer-bridge.js';
 
 function getFreePort(): Promise<number> {
@@ -46,10 +48,11 @@ async function connectMqttWsClient(
   clientId: string,
   username: string,
   password: string,
-  will?: { topic: string; payload: Buffer; qos: 0 | 1; retain: boolean }
+  will?: { topic: string; payload: Buffer; qos: 0 | 1; retain: boolean },
+  wsHeaders?: Record<string, string>
 ): Promise<MqttWsClient> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, ['mqtt']);
+    const ws = wsHeaders ? new WebSocket(url, ['mqtt'], { headers: wsHeaders }) : new WebSocket(url, ['mqtt']);
     const parser = mqttPacket.parser({ protocolVersion: 4 });
     const received: Array<{ topic: string; payload: string; retain: boolean }> = [];
     let subWaiter: (() => void) | null = null;
@@ -447,11 +450,22 @@ describe('Client Topics (CoreDrive): Unit Validation & Rate Limiter', () => {
       false
     );
 
-    // 5. uplink
+    // 5. uplink (including real CoreDrive RX echo objects)
     assert.strictEqual(
       validateClientPayload(
         'uplink',
-        JSON.stringify({ tag: 'cd-123', channel: '#coredrive', echoes: [] }),
+        JSON.stringify({
+          origin_id: pubkey,
+          origin: 'DriverOne',
+          timestamp: '2026-10-16T09:12:04.512Z',
+          type: 'UPLINK_PING',
+          tag: 'cd-123',
+          channel: '#coredrive',
+          scope: '#be',
+          pkt_hash: '0123456789abcdef',
+          echoes: [{ first_hop: 'a1b2', last_hop: 'c3d4', hops: 2, snr: -4.5, rssi: -98 }],
+          gps: { lat: 51.05, lon: 3.72, acc_m: 8 },
+        }),
         pubkey
       ).valid,
       true
@@ -461,13 +475,168 @@ describe('Client Topics (CoreDrive): Unit Validation & Rate Limiter', () => {
       false
     );
 
+    // Real CoreDrive RX payloads: full /rf counters, /regions with empty gps {}, /names with repeater_clock
+    assert.strictEqual(
+      validateClientPayload(
+        'rf',
+        JSON.stringify({
+          origin_id: pubkey,
+          origin: 'CarRig',
+          timestamp: '2026-10-16T09:12:04.512Z',
+          type: 'RF_SAMPLE',
+          gps: { lat: 51.2, lon: 4.4, acc_m: 8 },
+          stationary: false,
+          uptime_secs: 84213,
+          battery_mv: 4120,
+          queue_len: 0,
+          errors: 0,
+          noise_floor: -119,
+          last_rssi: -92,
+          last_snr: 6.25,
+          tx_air_secs: 12,
+          rx_air_secs: 340,
+          recv: 500,
+          sent: 40,
+          flood_rx: 450,
+          direct_rx: 50,
+          flood_tx: 30,
+          direct_tx: 10,
+          recv_errors: 2,
+        }),
+        pubkey
+      ).valid,
+      true
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'regions',
+        JSON.stringify({
+          origin_id: pubkey,
+          type: 'REGIONS',
+          target: otherPubkey,
+          regions: ['us-tx', '*'],
+          truncated: false,
+          repeater_clock: 1789000000,
+          gps: {},
+        }),
+        pubkey
+      ).valid,
+      true
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'names',
+        JSON.stringify({
+          origin_id: pubkey,
+          type: 'NODE_NAME',
+          target: otherPubkey,
+          name: 'Repeater-1',
+          repeater_clock: 1789000000,
+        }),
+        pubkey
+      ).valid,
+      true
+    );
+
+    // Strict schema rejections: extra top-level keys, extra gps keys, partial gps, bad echoes, oversized payload, proto keys
+    assert.strictEqual(
+      validateClientPayload(
+        'packets',
+        JSON.stringify({ raw: 'AABB', gps: { lat: 1, lon: 1 }, extra_field: 'nope' }),
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'rf',
+        JSON.stringify({ uptime_secs: 10, gps: { lat: 1, lon: 1 }, injected: 1 }),
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'regions',
+        JSON.stringify({ target: otherPubkey, regions: [], gps: { lat: 1 } }),
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'packets',
+        JSON.stringify({ raw: 'AABB', gps: { lat: 1, lon: 1, spoof: true } }),
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'packets',
+        '{"raw":"AABB","gps":{"lat":1,"lon":1},"__proto__":{"polluted":true}}',
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'uplink',
+        JSON.stringify({ tag: 'cd-1', channel: '#coredrive', echoes: ['not-an-object'] }),
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'uplink',
+        JSON.stringify({
+          tag: 'cd-1',
+          channel: '#coredrive',
+          echoes: [{ first_hop: 'ZZZZ', last_hop: 'a1b2', hops: 1 }],
+        }),
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'uplink',
+        JSON.stringify({
+          tag: 'cd-1',
+          channel: '#coredrive',
+          echoes: [{ first_hop: 'a1b2', last_hop: 'c3d4', hops: 0 }],
+        }),
+        pubkey
+      ).valid,
+      false
+    );
+    assert.strictEqual(
+      validateClientPayload(
+        'uplink',
+        JSON.stringify({
+          tag: 'cd-1',
+          channel: '#coredrive',
+          echoes: [{ first_hop: 'a1b2', last_hop: 'c3d4', hops: 1, extra: 'bad' }],
+        }),
+        pubkey
+      ).valid,
+      false
+    );
+    const oversizedPayload = JSON.stringify({
+      raw: 'AA',
+      origin: 'a'.repeat(MAX_CLIENT_PAYLOAD_BYTES),
+      gps: { lat: 1, lon: 1 },
+    });
+    assert.strictEqual(validateClientPayload('packets', oversizedPayload, pubkey).valid, false);
+
     // Non-object JSON rejected
     assert.strictEqual(validateClientPayload('packets', '[]', pubkey).valid, false);
     assert.strictEqual(validateClientPayload('packets', '{bad json', pubkey).valid, false);
   });
 
   it('enforces burst-tolerant per-pubkey and per-IP rate limits with bounded memory', () => {
-    const limiter = new ClientRateLimiter(5, 2, 10, 0, 60_000);
+    const limiter = new ClientRateLimiter(5, 2, 20, 0, 60_000);
     try {
       const t0 = 1_000_000;
       for (let i = 0; i < 5; i++) {
@@ -487,10 +656,107 @@ describe('Client Topics (CoreDrive): Unit Validation & Rate Limiter', () => {
         assert.strictEqual(limiter.consume(k, '198.51.100.77', t1), true);
       }
       assert.strictEqual(limiter.consume('f'.repeat(64), '198.51.100.77', t1), false);
-      assert.ok(limiter.getStats().trackedPubkeys <= 10);
+      assert.ok(limiter.getStats().trackedPubkeys <= 20);
     } finally {
       limiter.destroy();
     }
+  });
+
+  it('fails closed on ClientRateLimiter table saturation and checks IP bucket before pubkey insertion', () => {
+    const limiter = new ClientRateLimiter(2, 1, 5, 0, 60_000);
+    try {
+      const t0 = 1_000_000;
+      // Exhaust 5 distinct pubkeys across 5 distinct IPs (table full of actively depleted buckets)
+      const keys = Array.from({ length: 5 }, (_, i) => i.toString(16).padStart(64, '0'));
+      for (let i = 0; i < 5; i++) {
+        assert.strictEqual(limiter.consume(keys[i], `203.0.113.${i + 1}`, t0), true);
+        assert.strictEqual(limiter.consume(keys[i], `203.0.113.${i + 1}`, t0), true);
+        assert.strictEqual(limiter.consume(keys[i], `203.0.113.${i + 1}`, t0), false);
+      }
+      assert.strictEqual(limiter.getStats().trackedPubkeys, 5);
+
+      // 6th key must fail closed rather than evicting key[0] and resetting its limit
+      const extraKey = 'e'.repeat(64);
+      assert.strictEqual(limiter.consume(extraKey, '203.0.113.99', t0), false);
+      assert.strictEqual(limiter.getStats().saturatedDrops, 1);
+      assert.strictEqual(limiter.getStats().trackedPubkeys, 5);
+      // key[0] is still depleted!
+      assert.strictEqual(limiter.consume(keys[0], '203.0.113.1', t0), false);
+
+      // Once buckets refill back to full capacity (2s for burst=2 at 1/s), pruning frees slots
+      assert.strictEqual(limiter.consume(extraKey, '203.0.113.99', t0 + 2500), true);
+
+      // Exhausted IP cannot pollute pubkeyBuckets with brand-new pubkeys
+      const spamIp = '198.51.100.50';
+      const limiter2 = new ClientRateLimiter(2, 1, 100, 0, 60_000);
+      try {
+        // IP burst is 3*2 = 6
+        for (let i = 0; i < 6; i++) {
+          assert.strictEqual(limiter2.consume((100 + i).toString(16).padStart(64, '0'), spamIp, t0), true);
+        }
+        const beforeCount = limiter2.getStats().trackedPubkeys;
+        assert.strictEqual(limiter2.consume('a'.repeat(64), spamIp, t0), false);
+        assert.strictEqual(limiter2.getStats().trackedPubkeys, beforeCount);
+      } finally {
+        limiter2.destroy();
+      }
+    } finally {
+      limiter.destroy();
+    }
+  });
+
+  it('validates TRUSTED_PROXIES and ignores spoofed proxy headers from untrusted peers', () => {
+    const mkReq = (remoteAddress: string, headers: Record<string, string>) =>
+      ({
+        socket: { remoteAddress },
+        headers,
+      }) as any;
+
+    assert.strictEqual(normalizeIP('::ffff:127.0.0.1'), '127.0.0.1');
+    assert.strictEqual(parseTrustedProxies(''), null);
+    assert.strictEqual(parseTrustedProxies('not-an-ip, 10.0.0.0/99'), null);
+
+    // Default (null trustedProxies): ignores all proxy headers
+    const spoofReq = mkReq('::ffff:198.51.100.4', {
+      'cf-connecting-ip': '203.0.113.9',
+      'x-forwarded-for': '203.0.113.10',
+      'x-real-ip': '203.0.113.11',
+    });
+    assert.strictEqual(getClientIP(spoofReq, null), '198.51.100.4');
+
+    const trusted = parseTrustedProxies('127.0.0.1, 172.16.0.0/12, fd00::/8');
+    assert.ok(trusted);
+    assert.strictEqual(trusted.count, 3);
+
+    // Untrusted socket peer still ignored even when TRUSTED_PROXIES is set
+    assert.strictEqual(getClientIP(spoofReq, trusted), '198.51.100.4');
+
+    // Trusted proxy + CF-Connecting-IP
+    assert.strictEqual(
+      getClientIP(
+        mkReq('::ffff:172.18.0.2', { 'cf-connecting-ip': '203.0.113.42' }),
+        trusted
+      ),
+      '203.0.113.42'
+    );
+
+    // Trusted proxy + X-Forwarded-For walked right-to-left (defeats attacker-prepended IP)
+    assert.strictEqual(
+      getClientIP(
+        mkReq('127.0.0.1', { 'x-forwarded-for': '1.2.3.4, 203.0.113.88, 172.18.0.5' }),
+        trusted
+      ),
+      '203.0.113.88'
+    );
+
+    // Trusted proxy + invalid header value falls back to socket address
+    assert.strictEqual(
+      getClientIP(
+        mkReq('127.0.0.1', { 'cf-connecting-ip': 'not-an-ip' }),
+        trusted
+      ),
+      '127.0.0.1'
+    );
   });
 
   it('keeps peer-bridge client topic forwarding opt-in', () => {
@@ -515,7 +781,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
     const lowerKey = clientKey.publicKeyHex.toLowerCase();
     const { proc } = await spawnBroker('disabled', port, 'broker.local', tempDir, {
       ENABLE_CLIENT_TOPICS: 'false',
-      SUBSCRIBER_4: 'coredrive:cdpass123:5:10',
+      SUBSCRIBER_4: `coredrive:cdpass123:5:2:${lowerKey}`,
     });
 
     try {
@@ -555,7 +821,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
 
     const { proc } = await spawnBroker('client-e2e', port, 'broker.local', tempDir, {
       ENABLE_CLIENT_TOPICS: 'true',
-      SUBSCRIBER_4: 'coredrive:cdpass123:5:10',
+      SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Pubkey}`,
       CLIENT_RATE_LIMIT_BURST: '20',
       CLIENT_RATE_LIMIT_PER_SEC: '5',
       CLIENT_MAX_CONNECTIONS_PER_IP: '10',
@@ -719,7 +985,9 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
 
     const { proc } = await spawnBroker('limits', port, 'broker.local', tempDir, {
       ENABLE_CLIENT_TOPICS: 'true',
-      SUBSCRIBER_4: 'coredrive:cdpass123:5:2',
+      SUBSCRIBER_4: `driverA:passA:5:2:${allowedA}`,
+      SUBSCRIBER_5: `${allowedB}:passB:5:2`,
+      SUBSCRIBER_6: `driverC:passC:5:2:${deniedC}`,
       CLIENT_ALLOWED_PUBKEYS: `${allowedA},${allowedB}`,
       CLIENT_MAX_CONNECTIONS_PER_IP: '1',
     });
@@ -728,7 +996,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
     try {
       // Unapproved pubkey rejected for Role 5
       await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, deniedC, 'coredrive', 'cdpass123'),
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, deniedC, 'driverC', 'passC'),
         /CONNACK refused/
       );
 
@@ -749,17 +1017,26 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       await jwtClient.waitForClose(3000);
 
       // Connect allowedA (hits per-IP cap=1)
-      const c1 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedA, 'coredrive', 'cdpass123');
+      const c1 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedA, 'driverA', 'passA');
       clients.push(c1);
 
       // Different pubkey from same IP is blocked by CLIENT_MAX_CONNECTIONS_PER_IP=1
+      // Also prove spoofed proxy headers are ignored when TRUSTED_PROXIES is unset
       await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedB, 'coredrive', 'cdpass123'),
+        () =>
+          connectMqttWsClient(
+            `ws://127.0.0.1:${port}`,
+            allowedB,
+            allowedB,
+            'passB',
+            undefined,
+            { 'cf-connecting-ip': '203.0.113.10', 'x-forwarded-for': '203.0.113.11' }
+          ),
         /CONNACK refused/
       );
 
       // Reconnecting with the SAME clientId (allowedA) cleanly replaces c1 even with cap=1
-      const c1Reconnect = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedA, 'coredrive', 'cdpass123');
+      const c1Reconnect = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedA, 'driverA', 'passA');
       clients.push(c1Reconnect);
       await c1.waitForClose(3000);
 
@@ -769,10 +1046,10 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
         { qos: 1 }
       );
 
-      // Disconnecting c1Reconnect frees the per-IP slot so allowedB can now connect
+      // Disconnecting c1Reconnect frees the per-IP slot so allowedB (shorthand PUBKEY:pass:5:2) can now connect
       c1Reconnect.close();
       await c1Reconnect.waitForClose(3000);
-      const c2 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedB, 'coredrive', 'cdpass123');
+      const c2 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedB, allowedB, 'passB');
       clients.push(c2);
     } finally {
       for (const c of clients) c.close();
@@ -805,7 +1082,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       });
       const a1 = await spawnBroker('A1', portA1, 'a1.local', tempDir, {
         ENABLE_CLIENT_TOPICS: 'true',
-        SUBSCRIBER_4: 'coredrive:cdpass123:5:10',
+        SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Key}`,
         PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
         PEER_1: `ws://127.0.0.1:${portB1}|b1.local`,
       });
@@ -839,7 +1116,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       const a2 = await spawnBroker('A2', portA2, 'a2.local', tempDir, {
         ENABLE_CLIENT_TOPICS: 'true',
         PEER_FORWARD_CLIENT_TOPICS: 'true',
-        SUBSCRIBER_4: 'coredrive:cdpass123:5:10',
+        SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Key}`,
         PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
         PEER_1: `ws://127.0.0.1:${portB2}|b2.local`,
       });
@@ -899,7 +1176,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
         ALLOWED_REGIONS: 'DFW',
         ENABLE_CLIENT_TOPICS: 'true',
         PEER_FORWARD_CLIENT_TOPICS: 'true',
-        SUBSCRIBER_4: 'coredrive:cdpass123:5:10',
+        SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Key}`,
         PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
         PEER_1: `ws://127.0.0.1:${portB}|regb.local`,
       });
@@ -968,6 +1245,254 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
         p.kill();
         await new Promise((r) => p.once('exit', r));
       }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unbound Role 5 accounts, blocks cross-identity clientId takeovers, and isolates per-device quotas', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-takeover-'));
+    const port = await getFreePort();
+    const keyA = 'a1'.repeat(32);
+    const keyB = 'b2'.repeat(32);
+
+    const { proc, logs } = await spawnBroker('takeover', port, 'broker.local', tempDir, {
+      ENABLE_CLIENT_TOPICS: 'true',
+      CLIENT_MAX_CONNECTIONS_PER_IP: '10',
+      SUBSCRIBER_4: 'shared_unbound:sharedpass:5:50',
+      SUBSCRIBER_5: `driverA:passA:5:1:${keyA}`,
+      SUBSCRIBER_6: `driverB:passB:5:1:${keyB}`,
+    });
+
+    const clients: MqttWsClient[] = [];
+    try {
+      // Unbound Role 5 skipped at startup -> cannot log in
+      assert.ok(logs().includes('Skipping unbound Role 5 account "shared_unbound"'));
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, keyA, 'shared_unbound', 'sharedpass'),
+        /CONNACK refused/
+      );
+
+      // Bound Role 5 cannot authenticate with a different clientId
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, keyB, 'driverA', 'passA'),
+        /CONNACK refused/
+      );
+
+      // Connect driverA with clientId = keyA (hits driverA maxConnections=1)
+      const victim = await connectMqttWsClient(`ws://127.0.0.1:${port}`, keyA, 'driverA', 'passA');
+      const sub = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'sub_takeover', 'viewer', 'viewerpass123');
+      clients.push(victim, sub);
+      await sub.subscribe('meshcore/client/#');
+
+      // Another account (subscriber or another Role 5) trying to hijack keyA's clientId is rejected
+      await assert.rejects(
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, keyA, 'viewer', 'viewerpass123'),
+        /CONNACK refused/
+      );
+
+      // Victim remains live and can publish
+      await victim.publish(
+        `meshcore/client/${keyA}/uplink`,
+        JSON.stringify({ origin_id: keyA, tag: 'still-connected', channel: '#coredrive' }),
+        { qos: 1 }
+      );
+      await waitForCondition(() => sub.received.some((m) => m.topic === `meshcore/client/${keyA}/uplink`));
+
+      // DriverA's exhausted quota (1/1) does not block driverB
+      const clientB = await connectMqttWsClient(`ws://127.0.0.1:${port}`, keyB, 'driverB', 'passB');
+      clients.push(clientB);
+    } finally {
+      for (const c of clients) c.close();
+      proc.kill();
+      await new Promise((r) => proc.once('exit', r));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces AbuseDetector mutes on meshcore/client/* (muted observer cannot bypass via client topics)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-mute-'));
+    const port = await getFreePort();
+    const obsKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const lowerKey = obsKey.publicKeyHex.toLowerCase();
+
+    const { proc } = await spawnBroker('mute', port, 'broker.local', tempDir, {
+      ENABLE_CLIENT_TOPICS: 'true',
+      ABUSE_ENFORCEMENT_ENABLED: 'true',
+      ABUSE_BUCKET_CAPACITY: '2',
+      ABUSE_BUCKET_REFILL_RATE: '0.1',
+    });
+
+    const clients: MqttWsClient[] = [];
+    try {
+      const sub = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'sub_mute', 'viewer', 'viewerpass123');
+      clients.push(sub);
+      await sub.subscribe('meshcore/#');
+
+      const jwt = await createPeerJwt(obsKey, 'broker.local', 3600);
+      const client = await connectMqttWsClient(
+        `ws://127.0.0.1:${port}`,
+        `obs_${lowerKey.slice(0, 8)}`,
+        `v1_${obsKey.publicKeyHex}`,
+        jwt
+      );
+      clients.push(client);
+
+      // Exceed observer rate limit (capacity=2 -> 3rd triggers mute)
+      for (let i = 0; i < 4; i++) {
+        await client.publish(
+          `meshcore/SEA/${obsKey.publicKeyHex}/packets`,
+          JSON.stringify({ origin_id: obsKey.publicKeyHex, raw: `AA${i.toString(16).padStart(2, '0')}CCDD` }),
+          { qos: 1 }
+        );
+      }
+
+      // Now publish on meshcore/client/{own_pubkey}/packets -> must be silently silenced while muted
+      await client.publish(
+        `meshcore/client/${lowerKey}/packets`,
+        JSON.stringify({ origin_id: lowerKey, raw: 'AABBCCDD', gps: { lat: 10, lon: 20 } }),
+        { qos: 1 }
+      );
+      await new Promise((r) => setTimeout(r, 250));
+      assert.strictEqual(
+        sub.received.filter((m) => m.topic.startsWith('meshcore/client/')).length,
+        0,
+        'Muted observer must not bypass mute via meshcore/client/*'
+      );
+    } finally {
+      for (const c of clients) c.close();
+      proc.kill();
+      await new Promise((r) => proc.once('exit', r));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces CLIENT_ALLOWED_PUBKEYS and clientRateLimiter on peer-inbound client topics', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-peer-controls-'));
+    const portA = await getFreePort();
+    const portB = await getFreePort();
+    const peerKeyA = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const peerKeyB = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const allowedDriver = 'c1'.repeat(32);
+    const blockedDriver = 'c2'.repeat(32);
+
+    const procs: ChildProcess[] = [];
+    const clients: MqttWsClient[] = [];
+    try {
+      const b = await spawnBroker('PeerCtrlB', portB, 'b.local', tempDir, {
+        ENABLE_CLIENT_TOPICS: 'true',
+        PEER_FORWARD_CLIENT_TOPICS: 'true',
+        CLIENT_ALLOWED_PUBKEYS: allowedDriver,
+        CLIENT_RATE_LIMIT_BURST: '2',
+        CLIENT_RATE_LIMIT_PER_SEC: '0.1',
+        PEER_PRIVATE_KEY: peerKeyB.privateKeyHex,
+        AUTHORIZED_PEERS: peerKeyA.publicKeyHex,
+      });
+      const a = await spawnBroker('PeerCtrlA', portA, 'a.local', tempDir, {
+        ENABLE_CLIENT_TOPICS: 'true',
+        PEER_FORWARD_CLIENT_TOPICS: 'true',
+        SUBSCRIBER_4: `drv1:p1:5:2:${allowedDriver}`,
+        SUBSCRIBER_5: `drv2:p2:5:2:${blockedDriver}`,
+        PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
+        PEER_1: `ws://127.0.0.1:${portB}|b.local`,
+      });
+      procs.push(b.proc, a.proc);
+
+      const subB = await connectMqttWsClient(`ws://127.0.0.1:${portB}`, 'sub_pb', 'viewer', 'viewerpass123');
+      const d1 = await connectMqttWsClient(`ws://127.0.0.1:${portA}`, allowedDriver, 'drv1', 'p1');
+      const d2 = await connectMqttWsClient(`ws://127.0.0.1:${portA}`, blockedDriver, 'drv2', 'p2');
+      clients.push(subB, d1, d2);
+      await subB.subscribe('meshcore/#');
+      await waitForCondition(() => a.logs().includes('Connected to peer'));
+
+      // 3 distinct packets for allowedDriver (PeerB burst=2 -> 2 delivered, 3rd rate-limited)
+      for (let i = 0; i < 3; i++) {
+        await d1.publish(
+          `meshcore/client/${allowedDriver}/packets`,
+          JSON.stringify({ origin_id: allowedDriver, raw: `AA${i.toString(16).padStart(2, '0')}1122`, gps: { lat: 10, lon: 20 } }),
+          { qos: 1 }
+        );
+      }
+      // Packet for blockedDriver (allowed on PeerA, NOT in PeerB's CLIENT_ALLOWED_PUBKEYS)
+      await d2.publish(
+        `meshcore/client/${blockedDriver}/packets`,
+        JSON.stringify({ origin_id: blockedDriver, raw: 'BB001122', gps: { lat: 10, lon: 20 } }),
+        { qos: 1 }
+      );
+
+      await waitForCondition(() =>
+        subB.received.filter((m) => m.topic === `meshcore/client/${allowedDriver}/packets`).length >= 2
+      );
+      await new Promise((r) => setTimeout(r, 300));
+
+      assert.strictEqual(
+        subB.received.filter((m) => m.topic === `meshcore/client/${allowedDriver}/packets`).length,
+        2,
+        'PeerB must enforce clientRateLimiter on peer-inbound client topics'
+      );
+      assert.strictEqual(
+        subB.received.filter((m) => m.topic === `meshcore/client/${blockedDriver}/packets`).length,
+        0,
+        'PeerB must enforce CLIENT_ALLOWED_PUBKEYS on peer-inbound client topics'
+      );
+    } finally {
+      for (const c of clients) c.close();
+      for (const p of procs) {
+        p.kill();
+        await new Promise((r) => p.once('exit', r));
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not leak connection slots when a client drops mid-handshake before registration', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-connleak-'));
+    const port = await getFreePort();
+    const role5Key = 'f4'.repeat(32);
+
+    const { proc } = await spawnBroker('connleak', port, 'broker.local', tempDir, {
+      ENABLE_CLIENT_TOPICS: 'true',
+      CLIENT_MAX_CONNECTIONS_DEFAULT: '1',
+      CLIENT_MAX_CONNECTIONS_PER_IP: '1',
+      SUBSCRIBER_4: `driver_leak:pass123:5:1:${role5Key}`,
+    });
+
+    const clients: MqttWsClient[] = [];
+    try {
+      // Repeatedly open WS, send CONNECT, and terminate immediately before CONNACK/registerClient
+      for (let i = 0; i < 5; i++) {
+        await new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${port}`, ['mqtt']);
+          ws.on('open', () => {
+            ws.send(
+              mqttPacket.generate({
+                cmd: 'connect',
+                protocolId: 'MQTT',
+                protocolVersion: 4,
+                clean: true,
+                keepalive: 30,
+                clientId: role5Key,
+                username: 'driver_leak',
+                password: Buffer.from('pass123', 'utf-8'),
+              }),
+              () => {
+                ws.terminate();
+                resolve();
+              }
+            );
+          });
+          ws.on('error', reject);
+        });
+      }
+
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Slot must still be free (1/1 available) for a legitimate connection
+      const legit = await connectMqttWsClient(`ws://127.0.0.1:${port}`, role5Key, 'driver_leak', 'pass123');
+      clients.push(legit);
+    } finally {
+      for (const c of clients) c.close();
+      proc.kill();
+      await new Promise((r) => proc.once('exit', r));
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

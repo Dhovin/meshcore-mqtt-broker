@@ -2,6 +2,7 @@ import { config as dotenvConfig } from 'dotenv';
 import { getAirportInfo } from 'airport-utils';
 import { AbuseConfig } from './abuse-detector.js';
 import { ClientTopicConfig, parseAllowedClientPubkeys } from './client-topic.js';
+import { parseTrustedProxies } from './ip-utils.js';
 import { parseAllowedRegions } from './region-filter.js';
 
 // Load environment variables
@@ -66,6 +67,13 @@ export function loadMqttConfig() {
       ? Math.min(parsedLwtGraceMs, MAX_LWT_GRACE_MS)
       : 1000;
 
+  const trustedProxies = parseTrustedProxies(process.env.TRUSTED_PROXIES);
+  if (trustedProxies) {
+    console.log(
+      `[CONFIG] Trusted proxies configured (${trustedProxies.count} entry/entries) — honoring proxy IP headers from trusted hops`
+    );
+  }
+
   return {
     wsPort: parseInt(process.env.MQTT_WS_PORT!),
     tcpPort: parseInt(process.env.MQTT_TCP_PORT || '1883', 10),
@@ -78,6 +86,7 @@ export function loadMqttConfig() {
     lwtGraceMs,
     logLevel,
     allowedRegions,
+    trustedProxies,
   };
 }
 
@@ -175,7 +184,7 @@ export function loadClientTopicConfig(): ClientTopicConfig {
   const allowedPubkeys = parseAllowedClientPubkeys(process.env.CLIENT_ALLOWED_PUBKEYS);
   const rateLimitBurst = parsePositiveIntEnv('CLIENT_RATE_LIMIT_BURST', 150);
   const rateLimitPerSec = parsePositiveFloatEnv('CLIENT_RATE_LIMIT_PER_SEC', 5);
-  const maxConnectionsDefault = parsePositiveIntEnv('CLIENT_MAX_CONNECTIONS_DEFAULT', 50);
+  const maxConnectionsDefault = parsePositiveIntEnv('CLIENT_MAX_CONNECTIONS_DEFAULT', 2);
   const maxConnectionsPerIp = parsePositiveIntEnv('CLIENT_MAX_CONNECTIONS_PER_IP', 5);
   const allowLimitedSubscribers = process.env.CLIENT_ALLOW_LIMITED_SUBSCRIBERS === 'true';
   const peerForwardEnabled = process.env.PEER_FORWARD_CLIENT_TOPICS === 'true';

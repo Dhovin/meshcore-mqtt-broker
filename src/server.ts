@@ -113,12 +113,13 @@ enum SubscriberRole {
 }
 
 // Load subscriber users from environment variables
-// Format: SUBSCRIBER_1=username:password:role:maxConnections, SUBSCRIBER_2=username:password:role:maxConnections, etc.
-// Role: 1=admin (full+delete), 2=full_access (no hidden data), 3=limited (filtered data), 4=peer (inbound peer broker), 5=client_publisher (CoreDrive)
+// Format: SUBSCRIBER_1=username:password:role:maxConnections[:boundPubkey]
+// Role: 1=admin (full+delete), 2=full_access (no hidden data), 3=limited (filtered data), 4=peer (inbound peer broker), 5=client_publisher (CoreDrive, pubkey-bound)
 // maxConnections: number for override, D or omit to use default
 const subscriberUsers = new Map<string, string>();
 const subscriberRoles = new Map<string, SubscriberRole>();
 const subscriberMaxConnections = new Map<string, number>();
+const clientPublisherBoundPubkeys = new Map<string, string>();
 
 // Track active connections per subscriber username using unique per-connection tokens
 const subscriberActiveConnections = new Map<string, Set<string>>();
@@ -138,11 +139,10 @@ while (true) {
   const password = parts[1];
   const roleStr = parts[2];
   const maxConnStr = parts[3];
+  const boundPubkeyStr = parts[4];
   
   if (username && password) {
-    subscriberUsers.set(username, password);
-    
-    // Parse and store role (default to LIMITED if not specified or invalid)
+    // Parse role first so unbound Role 5 accounts can be rejected fail-closed
     let role = SubscriberRole.LIMITED;
     if (roleStr) {
       const roleNum = parseInt(roleStr);
@@ -150,6 +150,35 @@ while (true) {
         role = roleNum as SubscriberRole;
       }
     }
+
+    if (role === SubscriberRole.CLIENT_PUBLISHER) {
+      let boundPubkey: string | null = null;
+      if (boundPubkeyStr && boundPubkeyStr.length > 0) {
+        if (!isValidClientPubkey(boundPubkeyStr)) {
+          console.warn(`[CONFIG] Warning: Skipping Role 5 account "${username}" — invalid 64-hex bound pubkey in 5th field`);
+          subscriberIndex++;
+          continue;
+        }
+        if (isValidClientPubkey(username) && username.toLowerCase() !== boundPubkeyStr.toLowerCase()) {
+          console.warn(`[CONFIG] Warning: Skipping Role 5 account "${username}" — username pubkey disagrees with 5th-field bound pubkey`);
+          subscriberIndex++;
+          continue;
+        }
+        boundPubkey = boundPubkeyStr.toLowerCase();
+      } else if (isValidClientPubkey(username)) {
+        boundPubkey = username.toLowerCase();
+      } else {
+        console.warn(
+          `[CONFIG] Warning: Skipping unbound Role 5 account "${username}" — Role 5 requires a per-device 64-hex pubkey binding ` +
+          `(username:password:5:maxConn:PUBKEY or PUBKEY:password:5:maxConn). Use Ed25519 JWT (v1_{PUBKEY}) for zero-config auth.`
+        );
+        subscriberIndex++;
+        continue;
+      }
+      clientPublisherBoundPubkeys.set(username, boundPubkey);
+    }
+
+    subscriberUsers.set(username, password);
     subscriberRoles.set(username, role);
     
     // Parse and store max connections (D or empty = default, number = override)
@@ -181,7 +210,10 @@ while (true) {
       maxConnections: maxConn,
       activeConnections: activeSet,
     });
-    console.log(`[CONFIG] Loaded subscriber user: ${username} (role: ${roleNames[role]}, maxConnections: ${maxConn})`);
+    const boundInfo = role === SubscriberRole.CLIENT_PUBLISHER
+      ? `, pubkey: ${clientPublisherBoundPubkeys.get(username)!.substring(0, 8)}...`
+      : '';
+    console.log(`[CONFIG] Loaded subscriber user: ${username} (role: ${roleNames[role]}, maxConnections: ${maxConn}${boundInfo})`);
     if (role === SubscriberRole.CLIENT_PUBLISHER && !clientTopicConfig.enabled) {
       console.warn(`[CONFIG] Warning: Role 5 client_publisher account "${username}" configured while ENABLE_CLIENT_TOPICS=false (logins will be rejected until enabled)`);
     }
@@ -722,6 +754,15 @@ function authorizeClientTopicPublish(
     return;
   }
 
+  // Enforce existing AbuseDetector mutes so muted observers cannot bypass via meshcore/client/*
+  if (abuseDetector.shouldSilencePacket(lowerAuthPubkey)) {
+    if (isDebug) {
+      console.log(`${logPrefix} [ABUSE] Silenced client publish from muted publisher -> ${formatTopicForLog(packet.topic)}`);
+    }
+    dropPacketSilently(packet, callback);
+    return;
+  }
+
   // Client telemetry is time-series observations; never retain (including LWT)
   if (packet.retain) {
     if (isDebug) {
@@ -835,6 +876,90 @@ function authorizeClientTopicPublish(
   callback(null);
 }
 
+// Prevent a different authenticated identity from hijacking or kicking a live client via duplicate clientId
+function canReplaceExistingClient(
+  existing: any,
+  incoming: { clientType: ClientType; username?: string; publicKey?: string }
+): boolean {
+  if (!existing || existing.closed) {
+    return true;
+  }
+  if (existing.clientType !== incoming.clientType) {
+    return false;
+  }
+  if (incoming.clientType === ClientType.CLIENT_PUBLISHER) {
+    return (
+      existing.username === incoming.username &&
+      String(existing.clientPubkey || '').toLowerCase() === String(incoming.publicKey || '').toLowerCase()
+    );
+  }
+  if (incoming.clientType === ClientType.PUBLISHER) {
+    return String(existing.publicKey || '').toUpperCase() === String(incoming.publicKey || '').toUpperCase();
+  }
+  if (incoming.clientType === ClientType.SUBSCRIBER) {
+    return existing.username === incoming.username;
+  }
+  if (incoming.clientType === ClientType.PEER) {
+    if (incoming.publicKey) {
+      return String(existing.publicKey || '').toUpperCase() === incoming.publicKey.toUpperCase();
+    }
+    return existing.username === incoming.username;
+  }
+  return false;
+}
+
+// Idempotent release of connection-limit tokens (safe when called from clientDisconnect, connectionError, or stream close)
+function releaseClientConnectionSlot(client: any): void {
+  if (!client || client._connReleased || !client._connToken) {
+    return;
+  }
+  client._connReleased = true;
+
+  const clientType = client.clientType;
+  const username = client.username;
+  const connToken = client._connToken;
+  const logPrefix = getClientLogPrefix(client);
+
+  if (
+    (clientType === ClientType.SUBSCRIBER ||
+      clientType === ClientType.PEER ||
+      clientType === ClientType.CLIENT_PUBLISHER) &&
+    username
+  ) {
+    const activeConns = subscriberActiveConnections.get(username);
+    if (activeConns && activeConns.delete(connToken)) {
+      const defaultMax =
+        clientType === ClientType.CLIENT_PUBLISHER
+          ? clientTopicConfig.maxConnectionsDefault
+          : subscriberConfig.defaultMaxConnections;
+      const maxConn = subscriberMaxConnections.get(username) || defaultMax;
+      console.log(`${logPrefix} [CLIENT] Connection removed (${username}, connections: ${activeConns.size}/${maxConn})`);
+    }
+  }
+
+  const clientIp = client._clientPublisherIp;
+  if (clientType === ClientType.CLIENT_PUBLISHER && clientIp) {
+    const ipConns = clientPublisherConnsByIP.get(clientIp);
+    if (ipConns) {
+      ipConns.delete(connToken);
+      if (ipConns.size === 0) {
+        clientPublisherConnsByIP.delete(clientIp);
+      }
+    }
+  }
+}
+
+function attachConnectionSlotCleanup(client: any, stream: any): void {
+  if (stream && typeof stream.once === 'function') {
+    stream.once('close', () => {
+      releaseClientConnectionSlot(client);
+    });
+  }
+  if (client.closed || stream?.destroyed || stream?.readableEnded) {
+    releaseClientConnectionSlot(client);
+  }
+}
+
 // Authentication handler
 aedes.authenticate = async (client, username, password, callback) => {
   const logPrefix = `[C:${client.id}]`;
@@ -862,14 +987,15 @@ aedes.authenticate = async (client, username, password, callback) => {
         const stream = (client as any).conn;
 
         if (role === SubscriberRole.CLIENT_PUBLISHER) {
-          if (!isValidClientPubkey(client.id)) {
-            console.log(`${logPrefix} [AUTH] ✗ Client publisher rejected - clientId must be a 64-hex companion pubkey`);
+          const boundPubkey = clientPublisherBoundPubkeys.get(usernameStr);
+          if (!boundPubkey || !isValidClientPubkey(client.id) || client.id.toLowerCase() !== boundPubkey) {
+            console.log(`${logPrefix} [AUTH] ✗ Client publisher rejected - clientId must match bound 64-hex pubkey for ${usernameStr}`);
             sysMetrics.recordAuthFailure();
             callback(null, false);
             return;
           }
 
-          const lowerPubkey = client.id.toLowerCase();
+          const lowerPubkey = boundPubkey;
           if (clientTopicConfig.allowedPubkeys && !clientTopicConfig.allowedPubkeys.has(lowerPubkey)) {
             console.log(`${logPrefix} [AUTH] ✗ Client publisher rejected - pubkey ${lowerPubkey.substring(0, 8)}... not in CLIENT_ALLOWED_PUBKEYS`);
             sysMetrics.recordAuthFailure();
@@ -878,9 +1004,25 @@ aedes.authenticate = async (client, username, password, callback) => {
           }
 
           const existingClient = (aedes as any).clients?.[client.id];
+          if (
+            existingClient &&
+            existingClient !== client &&
+            !canReplaceExistingClient(existingClient, {
+              clientType: ClientType.CLIENT_PUBLISHER,
+              username: usernameStr,
+              publicKey: lowerPubkey,
+            })
+          ) {
+            console.log(`${logPrefix} [AUTH] ✗ Client publisher rejected - clientId collision with active session`);
+            sysMetrics.recordAuthFailure();
+            callback(null, false);
+            return;
+          }
+
           const replacingOwnSession = Boolean(
             existingClient &&
             existingClient !== client &&
+            !existingClient.closed &&
             (existingClient as any).clientType === ClientType.CLIENT_PUBLISHER &&
             (existingClient as any).username === usernameStr
           );
@@ -913,6 +1055,11 @@ aedes.authenticate = async (client, username, password, callback) => {
             return;
           }
 
+          if ((client as any).closed || stream?.destroyed || stream?.readableEnded) {
+            callback(null, false);
+            return;
+          }
+
           const connToken = `${client.id}#${++connectionSeq}`;
           activeConns.add(connToken);
           subscriberActiveConnections.set(usernameStr, activeConns);
@@ -939,8 +1086,25 @@ aedes.authenticate = async (client, username, password, callback) => {
             stream.client = client;
           }
 
+          attachConnectionSlotCleanup(client, stream);
           console.log(`[D:${lowerPubkey.substring(0, 8)}] [AUTH] ✓ Client publisher authenticated (${usernameStr}, connections: ${activeConns.size}/${maxConn})`);
           callback(null, true);
+          return;
+        }
+
+        const targetClientType = role === SubscriberRole.PEER ? ClientType.PEER : ClientType.SUBSCRIBER;
+        const existingClient = (aedes as any).clients?.[client.id];
+        if (
+          existingClient &&
+          existingClient !== client &&
+          !canReplaceExistingClient(existingClient, {
+            clientType: targetClientType,
+            username: usernameStr,
+          })
+        ) {
+          console.log(`${logPrefix} [AUTH] ✗ Subscriber login rejected - clientId collision with active session`);
+          sysMetrics.recordAuthFailure();
+          callback(null, false);
           return;
         }
 
@@ -951,6 +1115,11 @@ aedes.authenticate = async (client, username, password, callback) => {
         if (activeConns.size >= maxConn) {
           console.log(`${logPrefix} [AUTH] ✗ Subscriber connection limit exceeded (${usernameStr}, ${activeConns.size}/${maxConn})`);
           sysMetrics.recordAuthFailure();
+          callback(null, false);
+          return;
+        }
+
+        if ((client as any).closed || stream?.destroyed || stream?.readableEnded) {
           callback(null, false);
           return;
         }
@@ -979,7 +1148,8 @@ aedes.authenticate = async (client, username, password, callback) => {
           stream.trustedPeer = role === SubscriberRole.PEER;
           stream.client = client;
         }
-        
+
+        attachConnectionSlotCleanup(client, stream);
         callback(null, true);
       } else {
         console.log(`${logPrefix} [AUTH] ✗ Subscriber authentication failed - Invalid password`);
@@ -1057,6 +1227,18 @@ aedes.authenticate = async (client, username, password, callback) => {
 
     // Check if this public key is an authorized peer broker (AUTHORIZED_PEERS)
     if (peerConfig.authorizedPeerKeys && peerConfig.authorizedPeerKeys.has(publicKey)) {
+      const existingPeer = (aedes as any).clients?.[client.id];
+      if (
+        existingPeer &&
+        existingPeer !== client &&
+        !canReplaceExistingClient(existingPeer, { clientType: ClientType.PEER, publicKey })
+      ) {
+        console.log(`[P:${shortKey}] [AUTH] ✗ Peer login rejected - clientId collision with active session`);
+        sysMetrics.recordAuthFailure();
+        callback(null, false);
+        return;
+      }
+
       console.log(`[P:${shortKey}] [AUTH] ✓ Peer broker authenticated via Ed25519 JWT${tokenPayload.aud ? ` [aud: ${tokenPayload.aud}]` : ''}`);
       (client as any).publicKey = publicKey;
       (client as any).tokenPayload = tokenPayload;
@@ -1069,6 +1251,18 @@ aedes.authenticate = async (client, username, password, callback) => {
       }
 
       callback(null, true);
+      return;
+    }
+
+    const existingPub = (aedes as any).clients?.[client.id];
+    if (
+      existingPub &&
+      existingPub !== client &&
+      !canReplaceExistingClient(existingPub, { clientType: ClientType.PUBLISHER, publicKey })
+    ) {
+      console.log(`[O:${shortKey}] [AUTH] ✗ Publisher login rejected - clientId collision with active session`);
+      sysMetrics.recordAuthFailure();
+      callback(null, false);
       return;
     }
 
@@ -1300,6 +1494,25 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
         packet.retain = false;
       }
 
+      const lowerPubkey = validation.originId!.toLowerCase();
+      if (clientTopicConfig.allowedPubkeys && !clientTopicConfig.allowedPubkeys.has(lowerPubkey)) {
+        if (isDebug) {
+          console.log(`${logPrefix} [AUTHZ] ✗ Peer client publish dropped -> ${packet.topic} (pubkey not in CLIENT_ALLOWED_PUBKEYS)`);
+        }
+        sysMetrics.recordUnauthorizedPublish();
+        sysMetrics.recordInboundPeerInvalid(client);
+        dropPacketSilently(packet, callback);
+        return;
+      }
+
+      if (abuseDetector.shouldSilencePacket(lowerPubkey)) {
+        if (isDebug) {
+          console.log(`${logPrefix} [ABUSE] Silenced peer client publish from muted publisher -> ${packet.topic}`);
+        }
+        dropPacketSilently(packet, callback);
+        return;
+      }
+
       const payloadBuf = ensureBuffer(packet.payload);
       const dedup = checkCrossPathDuplicate(packet.topic, `client:${subtopic}`, payloadBuf, client.id, true);
       if (dedup.duplicate) {
@@ -1308,6 +1521,15 @@ aedes.authorizePublish = (client, packet, rawCallback) => {
         }
         sysMetrics.recordDuplicateFiltered();
         sysMetrics.recordInboundPeerDuplicate(client);
+        dropPacketSilently(packet, callback);
+        return;
+      }
+
+      if (!clientRateLimiter.consume(lowerPubkey)) {
+        if (isDebug) {
+          console.log(`${logPrefix} [RATE_LIMIT] Dropped peer client publish exceeding client rate limit -> ${packet.topic}`);
+        }
+        sysMetrics.recordClientRateLimited();
         dropPacketSilently(packet, callback);
         return;
       }
@@ -2175,8 +2397,6 @@ aedes.on('clientDisconnect', (client) => {
     
     // Clean up publisher, subscriber, peer, and client_publisher tracking
     const clientType = (client as any).clientType;
-    const username = (client as any).username;
-    const connToken = (client as any)._connToken || client.id;
     if (clientType === ClientType.PUBLISHER && (client as any).publicKey) {
       const pubKey = String((client as any).publicKey).toUpperCase();
       const activeSet = activePublishersByKey.get(pubKey);
@@ -2187,34 +2407,7 @@ aedes.on('clientDisconnect', (client) => {
         }
       }
     }
-    if (
-      (clientType === ClientType.SUBSCRIBER ||
-        clientType === ClientType.PEER ||
-        clientType === ClientType.CLIENT_PUBLISHER) &&
-      username
-    ) {
-      const activeConns = subscriberActiveConnections.get(username);
-      if (activeConns) {
-        activeConns.delete(connToken);
-        const defaultMax =
-          clientType === ClientType.CLIENT_PUBLISHER
-            ? clientTopicConfig.maxConnectionsDefault
-            : subscriberConfig.defaultMaxConnections;
-        const maxConn = subscriberMaxConnections.get(username) || defaultMax;
-        console.log(`${logPrefix} [CLIENT] Connection removed (${username}, connections: ${activeConns.size}/${maxConn})`);
-      }
-    }
-
-    const clientIp = (client as any)._clientPublisherIp;
-    if (clientType === ClientType.CLIENT_PUBLISHER && clientIp && connToken) {
-      const ipConns = clientPublisherConnsByIP.get(clientIp);
-      if (ipConns) {
-        ipConns.delete(connToken);
-        if (ipConns.size === 0) {
-          clientPublisherConnsByIP.delete(clientIp);
-        }
-      }
-    }
+    releaseClientConnectionSlot(client);
   }
 });
 
@@ -2256,13 +2449,22 @@ aedes.on('subscribe', (subscriptions, client) => {
 });
 
 aedes.on('clientError', (client, err) => {
+  releaseClientConnectionSlot(client);
   const logPrefix = getClientLogPrefix(client);
   console.log(`${logPrefix} [ERROR] Client error: ${err.message}`);
 });
 
+aedes.on('connectionError', (client, err) => {
+  releaseClientConnectionSlot(client);
+  if (isDebug) {
+    const logPrefix = client ? getClientLogPrefix(client) : '[C:unknown]';
+    console.log(`${logPrefix} [ERROR] Connection error: ${err.message}`);
+  }
+});
+
 // Create HTTP server for WebSocket
 const httpServer = createServer((req, res) => {
-  const clientIP = getClientIP(req);
+  const clientIP = getClientIP(req, mqttConfig.trustedProxies);
 
   // Reject HTTP requests from blocked IPs
   if (rateLimiter.isBlocked(clientIP)) {
@@ -2306,7 +2508,7 @@ const wsServer = new WebSocketServer({
 
 wsServer.on('connection', (ws, req) => {
   try {
-    const clientIP = getClientIP(req);
+    const clientIP = getClientIP(req, mqttConfig.trustedProxies);
     
     // Check if IP is blocked
     if (rateLimiter.isBlocked(clientIP)) {
@@ -2418,6 +2620,9 @@ wsServer.on('connection', (ws, req) => {
     // Handle WebSocket close
     ws.on('close', (code, reason) => {
       const clientInfo = (stream as any).client;
+      if (clientInfo) {
+        releaseClientConnectionSlot(clientInfo);
+      }
       const wasAuthenticated = (stream as any).authenticated;
       const isTrustedPeer = Boolean((stream as any).trustedPeer);
       const isRegionBlocked = Boolean((stream as any).regionBlocked);
@@ -2512,6 +2717,9 @@ if (ENABLE_TCP) {
 
     socket.on('close', () => {
       const clientInfo = (socket as any).client;
+      if (clientInfo) {
+        releaseClientConnectionSlot(clientInfo);
+      }
       const wasAuthenticated = (socket as any).authenticated;
       const isTrustedPeer = Boolean((socket as any).trustedPeer);
       const isRegionBlocked = Boolean((socket as any).regionBlocked);

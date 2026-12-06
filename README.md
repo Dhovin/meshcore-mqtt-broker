@@ -151,11 +151,12 @@ Subscribers authenticate using configured username/password accounts (`SUBSCRIBE
 
 Format:
 ```
-SUBSCRIBER_N=username:password:role:maxConnections
+SUBSCRIBER_N=username:password:role:maxConnections[:boundPubkey]
 ```
 - **Sequential Numbering**: Accounts must be numbered sequentially starting at `SUBSCRIBER_1` without gaps (`SUBSCRIBER_1`, `SUBSCRIBER_2`, `SUBSCRIBER_3`, ...). The broker stops loading at the first missing index.
 - **`role`**: `1` (Admin), `2` (Full Access), `3` (Limited), `4` (Peer), or `5` (Client Publisher for CoreDrive RX). Defaults to `3` (Limited) if omitted or invalid.
-- **`maxConnections`**: Maximum concurrent connections allowed for this username. Specify a positive integer to override, or `D` / omit to use `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` (default: `2`, or `CLIENT_MAX_CONNECTIONS_DEFAULT` = `50` for Role 5).
+- **`maxConnections`**: Maximum concurrent connections allowed for this username. Specify a positive integer to override, or `D` / omit to use `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` (default: `2`, or `CLIENT_MAX_CONNECTIONS_DEFAULT` = `2` for Role 5).
+- **`boundPubkey` (Required for Role 5)**: Role 5 accounts must bind to a specific 64-hex companion public key (`username:password:5:maxConnections:64_HEX_PUBKEY` or `64_HEX_PUBKEY:password:5:maxConnections`). Unbound Role 5 accounts are skipped fail-closed at startup.
 
 #### Subscriber Roles & Permissions
 
@@ -165,7 +166,7 @@ SUBSCRIBER_N=username:password:role:maxConnections
 | **Role 2 (`full_access`)** | Full Access | All public `meshcore/#` topics (including `meshcore/client/*`); blocked from `/internal`, `/serial/*`, and `$SYS/#` | Can publish bridge connection state notifications to `$SYS/broker/connection/#` (e.g., Mosquitto bridges); otherwise subscribe-only | None (unfiltered) |
 | **Role 3 (`limited`)** | Limited *(Default)* | All public observer `meshcore/{IATA}/#` topics; blocked from `meshcore/client/*` (unless `CLIENT_ALLOW_LIMITED_SUBSCRIBERS=true`), `/internal`, `/serial/*`, and `$SYS/#` | None (subscribe-only) | Sensitive fields stripped: `SNR`, `RSSI`, `score` removed from `/packets`; `stats`, `model`, `firmware_version` removed from `/status` |
 | **Role 4 (`peer`)** | Inbound Peer Broker | None (publish-only) | Can publish validated observer telemetry (`packets`, `status`, `neighbors`, `raw`) on `meshcore/{IATA}/{PUBLIC_KEY}/{subtopic}` (and `meshcore/client/*` when `PEER_FORWARD_CLIENT_TOPICS=true`) | N/A |
-| **Role 5 (`client_publisher`)** | CoreDrive Mobile Client *(requires `ENABLE_CLIENT_TOPICS=true`)* | None (publish-only) | Can publish validated non-retained JSON to `meshcore/client/{clientId}/{packets,rf,regions,names,uplink}` where `clientId` is a 64-hex companion pubkey | N/A |
+| **Role 5 (`client_publisher`)** | CoreDrive Mobile Client *(requires `ENABLE_CLIENT_TOPICS=true`)* | None (publish-only) | Can publish validated non-retained JSON to `meshcore/client/{bound_pubkey}/{packets,rf,regions,names,uplink}` where `clientId` matches the account's bound 64-hex companion pubkey | N/A |
 
 ### 3. Multi-Peer Origin-Only Forwarding (Broker-to-Broker Interconnect)
 
@@ -249,15 +250,16 @@ meshcore/client/{lowercase_64_hex_pubkey}/{subtopic}
 Allowed subtopics: `packets`, `rf`, `regions`, `names`, `uplink`.
 
 #### Authentication Modes
-1. **Ed25519 JWT (`v1_{PUBLIC_KEY}`)**: Recommended when the client signs MQTT JWTs with the companion's Ed25519 key (cryptographically binds topic identity to the radio key with no shared secret).
-2. **Role 5 Shared Publish-Only Account (`SUBSCRIBER_N=coredrive-rx:password:5:50`)**: Compatible with stock CoreDrive RX (`config.json` `mqttUsername`/`mqttPassword` + `clientId` set to the companion's 64-hex pubkey).
-   - **Security Consideration**: Because stock CoreDrive RX serves `mqttPassword` in `config.json` to browsers/APKs, treat it as a shared deployment credential (protect `config.json` behind Cloudflare Access/reverse proxy auth when possible, or restrict keys via `CLIENT_ALLOWED_PUBKEYS`).
-   - Role 5 clients are strictly publish-only, bound to `meshcore/client/{clientId}/*`, capped per account and per IP (`CLIENT_MAX_CONNECTIONS_PER_IP`), and cannot access observer topics, `/internal`, `/serial/*`, or subscriptions.
+1. **Ed25519 JWT (`v1_{PUBLIC_KEY}`)**: Recommended — cryptographically binds topic identity to the companion's Ed25519 key with zero shared secrets or per-device passwords.
+2. **Per-Device Pubkey-Bound Role 5 (`SUBSCRIBER_N=driver1:password:5:2:64_HEX_PUBKEY` or `64_HEX_PUBKEY:password:5:2`)**: Publish-only per-device credentials for clients that authenticate with username/password and `clientId` equal to their bound 64-hex companion pubkey.
+   - Unbound/shared Role 5 accounts are rejected fail-closed at startup to prevent cross-device pubkey spoofing and shared connection-slot exhaustion.
+   - Role 5 clients are strictly publish-only, bound to `meshcore/client/{bound_pubkey}/*`, cannot hijack another identity's `clientId`, are capped per device and per IP (`CLIENT_MAX_CONNECTIONS_PER_IP`), and cannot access observer topics, `/internal`, `/serial/*`, or subscriptions.
 
 #### Security, Privacy & Rate-Limiting Controls
 - **Fail-Closed**: Disabled unless `ENABLE_CLIENT_TOPICS=true`.
-- **Schema Validation & Non-Retained**: Strips `retain: true` and validates per-subtopic JSON schemas (finite GPS coordinates, bounded hex `raw`, `uptime_secs`, 64-hex `target`, etc.) before forwarding to CoreScope.
-- **Burst-Tolerant Rate Limiting**: Uses a dedicated per-pubkey and per-IP token bucket (`CLIENT_RATE_LIMIT_BURST=150`, `CLIENT_RATE_LIMIT_PER_SEC=5`) that soft-drops excess without triggering 4-hour observer mutes or reconnect storms during offline IndexedDB queue drains.
+- **Strict Schema Validation & Non-Retained**: Enforces an 8 KiB client payload cap (`MAX_CLIENT_PAYLOAD_BYTES`), strips `retain: true`, and enforces strict per-subtopic field allowlists (`packets`, `rf`, `regions`, `names`, `uplink`, nested `gps`, and `uplink.echoes[]`) before forwarding to CoreScope.
+- **Abuse Mute & Peer-Inbound Parity**: Honors `AbuseDetector` mutes (`shouldSilencePacket`) on `meshcore/client/*` so muted observers cannot bypass mutes, and applies `CLIENT_ALLOWED_PUBKEYS`, mute checks, and `ClientRateLimiter` to peer-forwarded client topics when `PEER_FORWARD_CLIENT_TOPICS=true`.
+- **Burst-Tolerant, Saturation-Safe Rate Limiting**: Uses a dedicated per-pubkey and per-IP token bucket (`CLIENT_RATE_LIMIT_BURST=150`, `CLIENT_RATE_LIMIT_PER_SEC=5`) that checks IP limits first, never evicts actively depleted buckets, and soft-drops excess without triggering 4-hour observer mutes or reconnect storms during offline IndexedDB queue drains.
 - **GPS Privacy & Region Isolation**: Blocked from Role 3 (`limited`) subscribers by default (`CLIENT_ALLOW_LIMITED_SUBSCRIBERS=false`), kept local-only by default (`PEER_FORWARD_CLIENT_TOPICS=false`), and never pollutes `$SYS/broker/regions` or `ALLOWED_REGIONS`.
 
 ---
@@ -355,7 +357,7 @@ This hybrid layout is optimized for **MQTT Explorer**:
 - Tracks failed or unauthenticated connection attempts by client IP across the **HTTP**, **WebSocket**, and **TCP MQTT** servers.
 - **Threshold**: `10` failed/unauthenticated connections within a `60`-second window blocks the IP for `300` seconds (5 minutes).
 - **Memory Bounds**: Capped at `10,000` IP records with a 5-minute background cleanup timer and prioritized eviction (expired records first, then oldest unblocked records; active blocks are never evicted).
-- **Proxy Header Support**: On HTTP/WebSocket connections, `getClientIP` inspects `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` before falling back to socket remote address (ideal behind Cloudflare Tunnels or reverse proxies).
+- **Trusted Proxy Header Support (`TRUSTED_PROXIES`)**: By default (`TRUSTED_PROXIES` empty), `getClientIP` ignores `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` and uses the direct TCP socket peer IP (fail-closed against header spoofing). When `TRUSTED_PROXIES` is set to comma-separated proxy IPs/CIDRs (e.g., Cloudflare Tunnel or reverse proxy subnets), forwarded headers are honored only from matching proxy hops (`X-Forwarded-For` walked right-to-left).
 
 ### 2. Publisher Abuse Detector (`AbuseDetector`)
 Tracks per-publisher behavioral metrics in memory and persists state to a SQLite database (`ABUSE_PERSISTENCE_PATH`):
@@ -392,6 +394,7 @@ cp .env.example .env
 | `MQTT_WS_PORT` | **Yes** | `8883` | Port for the HTTP / WebSocket MQTT listener |
 | `MQTT_HOST` | **Yes** | `0.0.0.0` | Host interface to bind listeners |
 | `AUTH_EXPECTED_AUDIENCE` | **Yes** *(can be empty)* | `""` | Expected `aud` claim in publisher JWT tokens (leave empty to skip audience check) |
+| `TRUSTED_PROXIES` | No | `""` | Comma-separated proxy IPs/CIDRs trusted to supply `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` (empty = ignore headers, fail-closed) |
 | `ENABLE_TCP_MQTT` | No | `false` | Set to `true` to enable the plain TCP MQTT listener |
 | `MQTT_TCP_PORT` | No | `1883` | Port for the optional plain TCP MQTT listener |
 | `HTTP_REDIRECT_URL` | No | `""` | Optional URL to redirect (`302`) non-WebSocket HTTP requests (except `/health` & `/healthz`) |
@@ -406,12 +409,12 @@ cp .env.example .env
 | Variable | Required in `.env` | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` | **Yes** | `2` | Default max concurrent connections per subscriber username |
-| `SUBSCRIBER_1`, `SUBSCRIBER_2`, ... | No | — | Sequential accounts in format `username:password:role:maxConnections` (`role`: `1`=Admin, `2`=Full, `3`=Limited, `4`=Peer, `5`=Client Publisher) |
+| `SUBSCRIBER_1`, `SUBSCRIBER_2`, ... | No | — | Sequential accounts in format `username:password:role:maxConnections[:boundPubkey]` (`role`: `1`=Admin, `2`=Full, `3`=Limited, `4`=Peer, `5`=Pubkey-bound Client Publisher) |
 | `ENABLE_CLIENT_TOPICS` | No | `false` | Enable `meshcore/client/{PUBLIC_KEY}/{packets,rf,regions,names,uplink}` ingestion for CoreDrive RX / CoreScope |
 | `CLIENT_ALLOWED_PUBKEYS` | No | `""` | Optional comma-separated 64-hex companion public keys permitted to publish to `meshcore/client/*` |
 | `CLIENT_RATE_LIMIT_BURST` | No | `150` | Burst capacity per companion pubkey (`3x` per IP) for offline queue drains |
 | `CLIENT_RATE_LIMIT_PER_SEC` | No | `5` | Sustained message refill rate per companion pubkey (`3x` per IP) |
-| `CLIENT_MAX_CONNECTIONS_DEFAULT` | No | `50` | Default max concurrent connections for Role 5 `client_publisher` accounts |
+| `CLIENT_MAX_CONNECTIONS_DEFAULT` | No | `2` | Default max concurrent connections for per-device Role 5 `client_publisher` accounts |
 | `CLIENT_MAX_CONNECTIONS_PER_IP` | No | `5` | Maximum concurrent Role 5 `client_publisher` connections allowed per client IP |
 | `CLIENT_ALLOW_LIMITED_SUBSCRIBERS` | No | `false` | Allow Role 3 (`limited`) subscribers to receive `meshcore/client/*` mobile GPS telemetry |
 | `PEER_FORWARD_CLIENT_TOPICS` | No | `false` | Forward `meshcore/client/*` topics across outbound/inbound peer broker interconnects |

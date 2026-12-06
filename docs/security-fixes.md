@@ -11,7 +11,7 @@ This document explains the security audit findings, architectural considerations
 | **1** | **Unbounded WebSocket `maxPayload`** | High | Configured `maxPayload: 1MB` on `WebSocketServer` to prevent memory exhaustion from giant unauthenticated frames. |
 | **2** | **Vulnerable Transitive Dependencies** | High | Upgraded `ws` to `^8.22.0` and uninstalled unused `websocket-stream` (which held a vulnerable nested `ws@3.3.3`), eliminating high-severity CVEs. |
 | **3** | **Unbounded Packet Parsing & Memory Exhaustion** | High | Implemented streaming MQTT remaining-length validation in `ws.on('message')` and TCP `socket.on('data')` via `MqttStreamValidator` to drop oversized packets before Aedes buffers them, plus `MQTT_MAX_PACKET_BYTES` (default 64KB) check in `aedes.authorizePublish`. |
-| **4** | **Proxy Header Trust in `getClientIP`** | Note | Documented: `getClientIP` trusts proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`), which is ideal behind Cloudflare Tunnels/reverse proxies. Left behavior intact. |
+| **4** | **Proxy Header Trust in `getClientIP`** | Medium | Hardened fail-closed: added `TRUSTED_PROXIES` CIDR/IP allowlist (`net.BlockList`). Proxy headers (`CF-Connecting-IP`, `X-Forwarded-For` walked right-to-left, `X-Real-IP`) are ignored unless the immediate TCP peer matches `TRUSTED_PROXIES`. |
 | **5** | **Rate-Limiter Eviction & Memory Bounds** | Medium | Bounded `failedConnectionsByIP` map to 10,000 entries with prioritized eviction (expired first, then unblocked LRU; active blocks are never evicted to prevent spoofing bypasses), periodic background sweeping, and enforcement across HTTP, WebSocket, and TCP listeners. |
 | **6** | **JWT Authentication & Node Clocks** | Medium | Relies on `@michaelhart/meshcore-decoder`'s built-in `exp` enforcement when present. Hardware tokens without `exp` remain supported for offline/clockless nodes. Avoided premature future `iat` lockouts for nodes with drifted clocks. |
 | **7** | **Password Comparison Timing Attacks** | Medium | Replaced `===` string comparison for subscriber passwords with `crypto.timingSafeEqual` in `src/crypto-utils.ts`. |
@@ -38,11 +38,11 @@ This document explains the security audit findings, architectural considerations
   - As byte chunks arrive from the socket, the validator decodes the MQTT variable-byte remaining-length field. If any packet declares a remaining length exceeding `maxPacketBytes + 4096` (headroom for topic/headers) or provides malformed length bytes (> 4 continuation bytes), the connection is immediately terminated (`ws.terminate()` / `stream.destroy()` or `socket.destroy()`).
   - In `aedes.authorizePublish`, payload length is strictly validated against `mqttConfig.maxPacketBytes` (default 64KB) before JSON parsing occurs.
 
-### 4. Client IP Header Trust (`getClientIP`)
-- **Architectural Note**:
-  - `getClientIP` reads `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` to extract the true client IP on HTTP and WebSocket connections (raw TCP connections use `socket.remoteAddress`).
-  - When the broker is deployed behind **Cloudflare Tunnels** or an Nginx/Caddy reverse proxy, this correctly identifies real client IPs for abuse detection and rate limiting.
-  - Note that if the HTTP/WebSocket port is ever exposed directly to the public internet on a raw IP without a proxy, connecting clients can specify these headers.
+### 4. Client IP Header Trust (`getClientIP` & `TRUSTED_PROXIES`)
+- **Hardened Behavior**:
+  - By default (`TRUSTED_PROXIES=""`), `getClientIP` ignores `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` and uses `req.socket.remoteAddress` (fail-closed against header spoofing).
+  - When `TRUSTED_PROXIES` is configured with reverse-proxy IPs or CIDRs (validated via Node.js `net.BlockList`), forwarded headers are honored **only** when the immediate TCP socket peer is in `TRUSTED_PROXIES`.
+  - `X-Forwarded-For` is walked right-to-left skipping trusted proxy hops so client-prepended spoofed entries cannot override the real remote IP.
 
 ### 5. Bounded `RateLimiter` Map & Secure Eviction
 - **The Issue**: An attacker generating failed connections from thousands of spoofed or distributed IPs could cause the rate limiter map to grow indefinitely. Furthermore, simple FIFO eviction would evict the oldest entries first—which are often the ones currently blocked—enabling an attacker to unblock themselves by flooding with spoofed IPs.
