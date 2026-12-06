@@ -184,17 +184,14 @@ export function loadClientTopicConfig(): ClientTopicConfig {
   const allowedPubkeys = parseAllowedClientPubkeys(process.env.CLIENT_ALLOWED_PUBKEYS);
   const rateLimitBurst = parsePositiveIntEnv('CLIENT_RATE_LIMIT_BURST', 150);
   const rateLimitPerSec = parsePositiveFloatEnv('CLIENT_RATE_LIMIT_PER_SEC', 5);
-  const maxConnectionsDefault = parsePositiveIntEnv('CLIENT_MAX_CONNECTIONS_DEFAULT', 2);
-  const maxConnectionsPerIp = parsePositiveIntEnv('CLIENT_MAX_CONNECTIONS_PER_IP', 5);
   const allowLimitedSubscribers = process.env.CLIENT_ALLOW_LIMITED_SUBSCRIBERS === 'true';
   const peerForwardEnabled = process.env.PEER_FORWARD_CLIENT_TOPICS === 'true';
 
   if (enabled) {
     console.log(
       `[CONFIG] Client topics (meshcore/client/*) enabled ` +
-      `(burst=${rateLimitBurst}, rate=${rateLimitPerSec}/s, maxConn=${maxConnectionsDefault}, ` +
-      `maxPerIP=${maxConnectionsPerIp}, allowLimited=${allowLimitedSubscribers}, ` +
-      `peerForward=${peerForwardEnabled}` +
+      `(burst=${rateLimitBurst}, rate=${rateLimitPerSec}/s, ` +
+      `allowLimited=${allowLimitedSubscribers}, peerForward=${peerForwardEnabled}` +
       `${allowedPubkeys ? `, allowedPubkeys=${allowedPubkeys.size}` : ''})`
     );
   }
@@ -204,8 +201,6 @@ export function loadClientTopicConfig(): ClientTopicConfig {
     allowedPubkeys,
     rateLimitBurst,
     rateLimitPerSec,
-    maxConnectionsDefault,
-    maxConnectionsPerIp,
     allowLimitedSubscribers,
     peerForwardEnabled,
   };

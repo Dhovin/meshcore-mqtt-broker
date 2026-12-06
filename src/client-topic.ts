@@ -21,8 +21,6 @@ export interface ClientTopicConfig {
   allowedPubkeys: Set<string> | null;
   rateLimitBurst: number;
   rateLimitPerSec: number;
-  maxConnectionsDefault: number;
-  maxConnectionsPerIp: number;
   allowLimitedSubscribers: boolean;
   peerForwardEnabled: boolean;
 }

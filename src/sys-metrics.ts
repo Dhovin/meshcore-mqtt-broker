@@ -479,7 +479,6 @@ export class SysMetricsCollector {
     const clientsMap = (this.aedes as any).clients || {};
     let connectedClients = 0;
     let connectedPublishers = 0;
-    let connectedClientPublishers = 0;
     let connectedSubscribers = 0;
     let connectedPeers = 0;
     let adminSubscribers = 0;
@@ -533,8 +532,6 @@ export class SysMetricsCollector {
         if (client.role === 1) adminSubscribers++;
         else if (client.role === 2) fullAccessSubscribers++;
         else limitedSubscribers++;
-      } else if (client.clientType === 'client_publisher') {
-        connectedClientPublishers++;
       } else if (client.clientType === 'peer') {
         connectedPeers++;
         const rec = this.getOrCreateInboundPeerRecord(client);
@@ -638,7 +635,6 @@ export class SysMetricsCollector {
       totalConnections: this.totalConnections,
       totalDisconnects: this.totalDisconnects,
       publishers: connectedPublishers,
-      clientPublishers: connectedClientPublishers,
       peers: connectedPeers,
       subscribers: {
         total: connectedSubscribers,
@@ -791,7 +787,6 @@ export class SysMetricsCollector {
         connected: connectedClients,
         maximum: this.maximumClients,
         publishers: connectedPublishers,
-        clientPublishers: connectedClientPublishers,
         peers: connectedPeers,
         subscribers: connectedSubscribers,
         websocket: wsConnections,
@@ -857,7 +852,6 @@ export class SysMetricsCollector {
     this.publishRetained('$SYS/broker/clients/connected', String(connectedClients));
     this.publishRetained('$SYS/broker/clients/maximum', String(this.maximumClients));
     this.publishRetained('$SYS/broker/clients/publishers', String(connectedPublishers));
-    this.publishRetained('$SYS/broker/clients/client_publishers', String(connectedClientPublishers));
     this.publishRetained('$SYS/broker/clients/peers', String(connectedPeers));
     this.publishRetained('$SYS/broker/clients/subscribers', String(connectedSubscribers));
     this.publishRetained('$SYS/broker/clients/websocket', String(wsConnections));

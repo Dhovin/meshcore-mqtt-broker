@@ -151,12 +151,11 @@ Subscribers authenticate using configured username/password accounts (`SUBSCRIBE
 
 Format:
 ```
-SUBSCRIBER_N=username:password:role:maxConnections[:boundPubkey]
+SUBSCRIBER_N=username:password:role:maxConnections
 ```
 - **Sequential Numbering**: Accounts must be numbered sequentially starting at `SUBSCRIBER_1` without gaps (`SUBSCRIBER_1`, `SUBSCRIBER_2`, `SUBSCRIBER_3`, ...). The broker stops loading at the first missing index.
-- **`role`**: `1` (Admin), `2` (Full Access), `3` (Limited), `4` (Peer), or `5` (Client Publisher for CoreDrive RX). Defaults to `3` (Limited) if omitted or invalid.
-- **`maxConnections`**: Maximum concurrent connections allowed for this username. Specify a positive integer to override, or `D` / omit to use `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` (default: `2`, or `CLIENT_MAX_CONNECTIONS_DEFAULT` = `2` for Role 5).
-- **`boundPubkey` (Required for Role 5)**: Role 5 accounts must bind to a specific 64-hex companion public key (`username:password:5:maxConnections:64_HEX_PUBKEY` or `64_HEX_PUBKEY:password:5:maxConnections`). Unbound Role 5 accounts are skipped fail-closed at startup.
+- **`role`**: `1` (Admin), `2` (Full Access), `3` (Limited), or `4` (Peer). Defaults to `3` (Limited) if omitted or invalid.
+- **`maxConnections`**: Maximum concurrent connections allowed for this username. Specify a positive integer to override, or `D` / omit to use `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` (default: `2`).
 
 #### Subscriber Roles & Permissions
 
@@ -166,7 +165,6 @@ SUBSCRIBER_N=username:password:role:maxConnections[:boundPubkey]
 | **Role 2 (`full_access`)** | Full Access | All public `meshcore/#` topics (including `meshcore/client/*`); blocked from `/internal`, `/serial/*`, and `$SYS/#` | Can publish bridge connection state notifications to `$SYS/broker/connection/#` (e.g., Mosquitto bridges); otherwise subscribe-only | None (unfiltered) |
 | **Role 3 (`limited`)** | Limited *(Default)* | All public observer `meshcore/{IATA}/#` topics; blocked from `meshcore/client/*` (unless `CLIENT_ALLOW_LIMITED_SUBSCRIBERS=true`), `/internal`, `/serial/*`, and `$SYS/#` | None (subscribe-only) | Sensitive fields stripped: `SNR`, `RSSI`, `score` removed from `/packets`; `stats`, `model`, `firmware_version` removed from `/status` |
 | **Role 4 (`peer`)** | Inbound Peer Broker | None (publish-only) | Can publish validated observer telemetry (`packets`, `status`, `neighbors`, `raw`) on `meshcore/{IATA}/{PUBLIC_KEY}/{subtopic}` (and `meshcore/client/*` when `PEER_FORWARD_CLIENT_TOPICS=true`) | N/A |
-| **Role 5 (`client_publisher`)** | CoreDrive Mobile Client *(requires `ENABLE_CLIENT_TOPICS=true`)* | None (publish-only) | Can publish validated non-retained JSON to `meshcore/client/{bound_pubkey}/{packets,rf,regions,names,uplink}` where `clientId` matches the account's bound 64-hex companion pubkey | N/A |
 
 ### 3. Multi-Peer Origin-Only Forwarding (Broker-to-Broker Interconnect)
 
@@ -249,11 +247,8 @@ meshcore/client/{lowercase_64_hex_pubkey}/{subtopic}
 
 Allowed subtopics: `packets`, `rf`, `regions`, `names`, `uplink`.
 
-#### Authentication Modes
-1. **Ed25519 JWT (`v1_{PUBLIC_KEY}`)**: Recommended — cryptographically binds topic identity to the companion's Ed25519 key with zero shared secrets or per-device passwords.
-2. **Per-Device Pubkey-Bound Role 5 (`SUBSCRIBER_N=driver1:password:5:2:64_HEX_PUBKEY` or `64_HEX_PUBKEY:password:5:2`)**: Publish-only per-device credentials for clients that authenticate with username/password and `clientId` equal to their bound 64-hex companion pubkey.
-   - Unbound/shared Role 5 accounts are rejected fail-closed at startup to prevent cross-device pubkey spoofing and shared connection-slot exhaustion.
-   - Role 5 clients are strictly publish-only, bound to `meshcore/client/{bound_pubkey}/*`, cannot hijack another identity's `clientId`, are capped per device and per IP (`CLIENT_MAX_CONNECTIONS_PER_IP`), and cannot access observer topics, `/internal`, `/serial/*`, or subscriptions.
+#### Authentication
+- **Ed25519 JWT (`v1_{UPPERCASE_PUBLIC_KEY}`)**: Clients authenticate exclusively with an Ed25519-signed MeshCore JWT token (no shared passwords or static client accounts). The topic's `{PUBLIC_KEY}` segment and optional payload `origin_id` are bound strictly to the authenticated JWT public key.
 
 #### Security, Privacy & Rate-Limiting Controls
 - **Fail-Closed**: Disabled unless `ENABLE_CLIENT_TOPICS=true`.
@@ -292,7 +287,6 @@ This hybrid layout is optimized for **MQTT Explorer**:
 | `$SYS/broker/clients/connected` | Number | Currently connected clients |
 | `$SYS/broker/clients/maximum` | Number | Peak concurrent connected clients since startup |
 | `$SYS/broker/clients/publishers` | Number | Currently connected MeshCore publishers |
-| `$SYS/broker/clients/client_publishers` | Number | Currently connected Role 5 CoreDrive client publishers |
 | `$SYS/broker/clients/peers` | Number | Currently connected inbound peer brokers |
 | `$SYS/broker/clients/subscribers` | Number | Currently connected subscribers |
 | `$SYS/broker/peers` | JSON | Full inbound & outbound peer snapshot (`publicKey`, `inbound`, `outboundTotals`, and per-peer details) |
@@ -409,13 +403,11 @@ cp .env.example .env
 | Variable | Required in `.env` | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` | **Yes** | `2` | Default max concurrent connections per subscriber username |
-| `SUBSCRIBER_1`, `SUBSCRIBER_2`, ... | No | — | Sequential accounts in format `username:password:role:maxConnections[:boundPubkey]` (`role`: `1`=Admin, `2`=Full, `3`=Limited, `4`=Peer, `5`=Pubkey-bound Client Publisher) |
+| `SUBSCRIBER_1`, `SUBSCRIBER_2`, ... | No | — | Sequential accounts in format `username:password:role:maxConnections` (`role`: `1`=Admin, `2`=Full, `3`=Limited, `4`=Peer) |
 | `ENABLE_CLIENT_TOPICS` | No | `false` | Enable `meshcore/client/{PUBLIC_KEY}/{packets,rf,regions,names,uplink}` ingestion for CoreDrive RX / CoreScope |
 | `CLIENT_ALLOWED_PUBKEYS` | No | `""` | Optional comma-separated 64-hex companion public keys permitted to publish to `meshcore/client/*` |
 | `CLIENT_RATE_LIMIT_BURST` | No | `150` | Burst capacity per companion pubkey (`3x` per IP) for offline queue drains |
 | `CLIENT_RATE_LIMIT_PER_SEC` | No | `5` | Sustained message refill rate per companion pubkey (`3x` per IP) |
-| `CLIENT_MAX_CONNECTIONS_DEFAULT` | No | `2` | Default max concurrent connections for per-device Role 5 `client_publisher` accounts |
-| `CLIENT_MAX_CONNECTIONS_PER_IP` | No | `5` | Maximum concurrent Role 5 `client_publisher` connections allowed per client IP |
 | `CLIENT_ALLOW_LIMITED_SUBSCRIBERS` | No | `false` | Allow Role 3 (`limited`) subscribers to receive `meshcore/client/*` mobile GPS telemetry |
 | `PEER_FORWARD_CLIENT_TOPICS` | No | `false` | Forward `meshcore/client/*` topics across outbound/inbound peer broker interconnects |
 | `PEER_PRIVATE_KEY` | No | `""` | Optional 64-char or 128-char hex Ed25519 private key for outbound peer JWT signing (auto-generated on startup in `/data/peer-identity.json` and exposed in the startup banner + `$SYS/broker/public_key` if omitted) |

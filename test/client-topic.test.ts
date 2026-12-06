@@ -774,24 +774,17 @@ describe('Client Topics (CoreDrive): Unit Validation & Rate Limiter', () => {
 });
 
 describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
-  it('fails closed when ENABLE_CLIENT_TOPICS=false (Role 5 login refused, JWT client publish rejected)', async () => {
+  it('fails closed when ENABLE_CLIENT_TOPICS=false (JWT client publish rejected)', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-disabled-'));
     const port = await getFreePort();
     const clientKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
     const lowerKey = clientKey.publicKeyHex.toLowerCase();
     const { proc } = await spawnBroker('disabled', port, 'broker.local', tempDir, {
       ENABLE_CLIENT_TOPICS: 'false',
-      SUBSCRIBER_4: `coredrive:cdpass123:5:2:${lowerKey}`,
     });
 
     try {
-      // Role 5 refused
-      await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, lowerKey, 'coredrive', 'cdpass123'),
-        /CONNACK refused/
-      );
-
-      // JWT client publish to meshcore/client/* rejected & closed
+      // Role 5 is no longer supported even if configured
       const jwt = await createPeerJwt(clientKey, 'broker.local', 3600);
       const jwtClient = await connectMqttWsClient(
         `ws://127.0.0.1:${port}`,
@@ -812,19 +805,17 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
     }
   });
 
-  it('supports Ed25519 JWT and Role 5 CoreDrive publishing, enforces ACLs, privacy filtering, schema drops, and $SYS metrics', async () => {
+  it('supports Ed25519 JWT CoreDrive publishing, enforces ACLs, privacy filtering, schema drops, and $SYS metrics', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-e2e-'));
     const port = await getFreePort();
     const jwtDriver = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
-    const role5Pubkey = 'b4'.repeat(32);
+    const lowerJwtKey = jwtDriver.publicKeyHex.toLowerCase();
     const otherPubkey = 'c5'.repeat(32);
 
     const { proc } = await spawnBroker('client-e2e', port, 'broker.local', tempDir, {
       ENABLE_CLIENT_TOPICS: 'true',
-      SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Pubkey}`,
       CLIENT_RATE_LIMIT_BURST: '20',
       CLIENT_RATE_LIMIT_PER_SEC: '5',
-      CLIENT_MAX_CONNECTIONS_PER_IP: '10',
     });
 
     const clients: MqttWsClient[] = [];
@@ -838,63 +829,46 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       await fullSub.subscribe('meshcore/#');
       await limitedSub.subscribe('meshcore/#');
 
-      // 1. Non-64-hex clientId rejected for Role 5
-      await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, 'not-a-pubkey', 'coredrive', 'cdpass123'),
-        /CONNACK refused/
-      );
-
-      // 2. Role 5 connects with 64-hex clientId and publishes all 5 subtopics with QoS 1 + retain=true (must be stripped)
-      const role5Client = await connectMqttWsClient(`ws://127.0.0.1:${port}`, role5Pubkey, 'coredrive', 'cdpass123');
-      clients.push(role5Client);
-
-      const payloads: Array<[string, Record<string, any>]> = [
-        ['packets', { origin_id: role5Pubkey, raw: 'AABBCCDD', SNR: -5, RSSI: -90, gps: { lat: 32.77, lon: -96.79, acc_m: 5 } }],
-        ['rf', { origin_id: role5Pubkey, uptime_secs: 100, noise_floor: -115, gps: { lat: 32.77, lon: -96.79 } }],
-        ['regions', { origin_id: role5Pubkey, target: otherPubkey, regions: ['us-tx', '*'] }],
-        ['names', { origin_id: role5Pubkey, target: otherPubkey, name: 'DFW-Repeater-1' }],
-        ['uplink', { origin_id: role5Pubkey, tag: 'cd-test-1', channel: '#coredrive', echoes: [] }],
-      ];
-
-      for (const [sub, body] of payloads) {
-        await role5Client.publish(`meshcore/CLIENT/${role5Pubkey.toUpperCase()}/${sub}`, JSON.stringify(body), {
-          qos: 1,
-          retain: true,
-        });
-      }
-
-      // 3. Unknown subtopic and invalid JSON payload are silently dropped (QoS 1 PUBACK received, socket stays open)
-      await role5Client.publish(
-        `meshcore/client/${role5Pubkey}/unknown_subtopic`,
-        JSON.stringify({ origin_id: role5Pubkey }),
-        { qos: 1 }
-      );
-      await role5Client.publish(
-        `meshcore/client/${role5Pubkey}/packets`,
-        JSON.stringify({ origin_id: role5Pubkey, raw: 'AABB' }), // missing gps
-        { qos: 1 }
-      );
-      // Verify connection is still alive after silent drops
-      await role5Client.publish(
-        `meshcore/client/${role5Pubkey}/uplink`,
-        JSON.stringify({ origin_id: role5Pubkey, tag: 'still-alive', channel: '#coredrive' }),
-        { qos: 1 }
-      );
-
-      // 4. Ed25519 JWT client publishes both client/* and normal observer SEA/packets
+      // 1. Ed25519 JWT client publishes all 5 subtopics with QoS 1 + retain=true (must be stripped)
       const jwt = await createPeerJwt(jwtDriver, 'broker.local', 3600);
       const jwtClient = await connectMqttWsClient(
         `ws://127.0.0.1:${port}`,
-        `obs_${jwtDriver.publicKeyHex.slice(0, 8)}`,
+        `drv_${lowerJwtKey.slice(0, 8)}`,
         `v1_${jwtDriver.publicKeyHex}`,
         jwt
       );
       clients.push(jwtClient);
 
-      const lowerJwtKey = jwtDriver.publicKeyHex.toLowerCase();
+      const payloads: Array<[string, Record<string, any>]> = [
+        ['packets', { origin_id: lowerJwtKey, raw: 'AABBCCDD', SNR: -5, RSSI: -90, gps: { lat: 32.77, lon: -96.79, acc_m: 5 } }],
+        ['rf', { origin_id: lowerJwtKey, uptime_secs: 100, noise_floor: -115, gps: { lat: 32.77, lon: -96.79 } }],
+        ['regions', { origin_id: lowerJwtKey, target: otherPubkey, regions: ['us-tx', '*'], gps: {} }],
+        ['names', { origin_id: lowerJwtKey, target: otherPubkey, name: 'DFW-Repeater-1' }],
+        ['uplink', { origin_id: lowerJwtKey, tag: 'cd-test-1', channel: '#coredrive', echoes: [] }],
+      ];
+
+      for (const [sub, body] of payloads) {
+        await jwtClient.publish(`meshcore/CLIENT/${jwtDriver.publicKeyHex}/${sub}`, JSON.stringify(body), {
+          qos: 1,
+          retain: true,
+        });
+      }
+
+      // 2. Unknown subtopic and invalid JSON payload are silently dropped (QoS 1 PUBACK received, socket stays open)
       await jwtClient.publish(
-        `meshcore/CLIENT/${jwtDriver.publicKeyHex}/packets`,
-        JSON.stringify({ origin_id: jwtDriver.publicKeyHex, raw: '11223344', gps: { lat: 30.26, lon: -97.74 } }),
+        `meshcore/client/${lowerJwtKey}/unknown_subtopic`,
+        JSON.stringify({ origin_id: lowerJwtKey }),
+        { qos: 1 }
+      );
+      await jwtClient.publish(
+        `meshcore/client/${lowerJwtKey}/packets`,
+        JSON.stringify({ origin_id: lowerJwtKey, raw: 'AABB' }), // missing gps
+        { qos: 1 }
+      );
+      // Verify connection is still alive after silent drops and can publish normal observer SEA/packets too
+      await jwtClient.publish(
+        `meshcore/client/${lowerJwtKey}/uplink`,
+        JSON.stringify({ origin_id: lowerJwtKey, tag: 'still-alive', channel: '#coredrive' }),
         { qos: 1 }
       );
       await jwtClient.publish(
@@ -904,13 +878,13 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       );
 
       await waitForCondition(() =>
-        fullSub.received.filter((m) => m.topic.startsWith('meshcore/client/')).length >= 7 &&
+        fullSub.received.filter((m) => m.topic.startsWith('meshcore/client/')).length >= 6 &&
         limitedSub.received.some((m) => m.topic === `meshcore/SEA/${jwtDriver.publicKeyHex}/packets`)
       );
 
-      // Verify Role 2 received all 7 valid client messages, normalized lowercase, with retain stripped
+      // Verify Role 2 received all 6 valid client messages, normalized lowercase, with retain stripped
       const fullClientMsgs = fullSub.received.filter((m) => m.topic.startsWith('meshcore/client/'));
-      assert.strictEqual(fullClientMsgs.length, 7);
+      assert.strictEqual(fullClientMsgs.length, 6);
       assert.ok(fullClientMsgs.every((m) => m.retain === false));
       assert.ok(fullClientMsgs.some((m) => m.topic === `meshcore/client/${lowerJwtKey}/packets`));
       assert.ok(!fullClientMsgs.some((m) => m.topic.includes('unknown_subtopic')));
@@ -931,10 +905,10 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       await new Promise((r) => setTimeout(r, 150));
       assert.strictEqual(lateAdmin.received.length, 0, 'Client messages must never be retained');
 
-      // Check $SYS telemetry: client_publishers >= 1, client_* subtopic counts, and NO "client" region
+      // Check $SYS telemetry: publishers >= 1, client_* subtopic counts, and NO "client" region
       await waitForCondition(() =>
         adminSub.received.some((m) => m.topic === '$SYS/broker/traffic/by_subtopic/client_uplink' && Number(m.payload) >= 2) &&
-        adminSub.received.some((m) => m.topic === '$SYS/broker/clients/client_publishers' && Number(m.payload) >= 1) &&
+        adminSub.received.some((m) => m.topic === '$SYS/broker/clients/publishers' && Number(m.payload) >= 1) &&
         adminSub.received.some((m) => m.topic === '$SYS/broker/regions')
       );
       const latestRegions = [...adminSub.received].reverse().find((m) => m.topic === '$SYS/broker/regions');
@@ -943,30 +917,13 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       assert.strictEqual(parsedRegions.regions.client, undefined);
       assert.strictEqual(parsedRegions.regions.CLIENT, undefined);
 
-      // 5. Role 5 ACL violations disconnect the client:
-      // 5a. Cross-pubkey publish
-      await role5Client.publish(
+      // 3. Cross-pubkey ACL violation disconnects the JWT client
+      await jwtClient.publish(
         `meshcore/client/${otherPubkey}/packets`,
         JSON.stringify({ origin_id: otherPubkey, raw: 'AABB', gps: { lat: 1, lon: 1 } }),
         { qos: 0 }
       );
-      await role5Client.waitForClose(3000);
-
-      // 5b. Publishing to observer IATA topic
-      const role5ClientB = await connectMqttWsClient(`ws://127.0.0.1:${port}`, role5Pubkey, 'coredrive', 'cdpass123');
-      clients.push(role5ClientB);
-      await role5ClientB.publish(
-        `meshcore/SEA/${role5Pubkey.toUpperCase()}/packets`,
-        JSON.stringify({ origin_id: role5Pubkey, raw: 'AABB' }),
-        { qos: 0 }
-      );
-      await role5ClientB.waitForClose(3000);
-
-      // 5c. Attempting to subscribe
-      const role5ClientC = await connectMqttWsClient(`ws://127.0.0.1:${port}`, role5Pubkey, 'coredrive', 'cdpass123');
-      clients.push(role5ClientC);
-      role5ClientC.subscribe('meshcore/#').catch(() => {});
-      await role5ClientC.waitForClose(3000);
+      await jwtClient.waitForClose(3000);
     } finally {
       for (const c of clients) c.close();
       proc.kill();
@@ -975,30 +932,29 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
     }
   });
 
-  it('enforces CLIENT_ALLOWED_PUBKEYS, per-IP connection caps, and clean same-clientId reconnect replacement', async () => {
+  it('enforces CLIENT_ALLOWED_PUBKEYS and per-IP rate limits (ignoring spoofed proxy headers without TRUSTED_PROXIES)', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-limits-'));
     const port = await getFreePort();
-    const allowedA = '11'.repeat(32);
-    const allowedB = '22'.repeat(32);
-    const deniedC = '33'.repeat(32);
+    const key1 = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const key2 = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const key3 = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const key4 = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
     const deniedJwtKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
 
+    const allowedKeys = [key1, key2, key3, key4];
     const { proc } = await spawnBroker('limits', port, 'broker.local', tempDir, {
       ENABLE_CLIENT_TOPICS: 'true',
-      SUBSCRIBER_4: `driverA:passA:5:2:${allowedA}`,
-      SUBSCRIBER_5: `${allowedB}:passB:5:2`,
-      SUBSCRIBER_6: `driverC:passC:5:2:${deniedC}`,
-      CLIENT_ALLOWED_PUBKEYS: `${allowedA},${allowedB}`,
-      CLIENT_MAX_CONNECTIONS_PER_IP: '1',
+      CLIENT_ALLOWED_PUBKEYS: allowedKeys.map((k) => k.publicKeyHex).join(','),
+      // Per-IP burst = 3 * 1 = 3
+      CLIENT_RATE_LIMIT_BURST: '1',
+      CLIENT_RATE_LIMIT_PER_SEC: '0.1',
     });
 
     const clients: MqttWsClient[] = [];
     try {
-      // Unapproved pubkey rejected for Role 5
-      await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, deniedC, 'driverC', 'passC'),
-        /CONNACK refused/
-      );
+      const sub = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'sub_limits', 'viewer', 'viewerpass123');
+      clients.push(sub);
+      await sub.subscribe('meshcore/client/#');
 
       // Unapproved pubkey rejected for JWT client publish
       const deniedJwt = await createPeerJwt(deniedJwtKey, 'broker.local', 3600);
@@ -1016,41 +972,48 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       );
       await jwtClient.waitForClose(3000);
 
-      // Connect allowedA (hits per-IP cap=1)
-      const c1 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedA, 'driverA', 'passA');
-      clients.push(c1);
+      // 3 distinct allowed JWT clients from same IP consume the 3-token IP burst
+      for (const k of [key1, key2, key3]) {
+        const token = await createPeerJwt(k, 'broker.local', 3600);
+        const c = await connectMqttWsClient(
+          `ws://127.0.0.1:${port}`,
+          `drv_${k.publicKeyHex.slice(0, 8)}`,
+          `v1_${k.publicKeyHex}`,
+          token
+        );
+        clients.push(c);
+        await c.publish(
+          `meshcore/client/${k.publicKeyHex.toLowerCase()}/packets`,
+          JSON.stringify({ origin_id: k.publicKeyHex, raw: 'AABB', gps: { lat: 1, lon: 1 } }),
+          { qos: 1 }
+        );
+      }
 
-      // Different pubkey from same IP is blocked by CLIENT_MAX_CONNECTIONS_PER_IP=1
-      // Also prove spoofed proxy headers are ignored when TRUSTED_PROXIES is unset
-      await assert.rejects(
-        () =>
-          connectMqttWsClient(
-            `ws://127.0.0.1:${port}`,
-            allowedB,
-            allowedB,
-            'passB',
-            undefined,
-            { 'cf-connecting-ip': '203.0.113.10', 'x-forwarded-for': '203.0.113.11' }
-          ),
-        /CONNACK refused/
+      // 4th allowed JWT client sending spoofed proxy headers is still rate-limited under 127.0.0.1
+      const token4 = await createPeerJwt(key4, 'broker.local', 3600);
+      const c4 = await connectMqttWsClient(
+        `ws://127.0.0.1:${port}`,
+        `drv_${key4.publicKeyHex.slice(0, 8)}`,
+        `v1_${key4.publicKeyHex}`,
+        token4,
+        undefined,
+        { 'cf-connecting-ip': '203.0.113.10', 'x-forwarded-for': '203.0.113.11' }
       );
-
-      // Reconnecting with the SAME clientId (allowedA) cleanly replaces c1 even with cap=1
-      const c1Reconnect = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedA, 'driverA', 'passA');
-      clients.push(c1Reconnect);
-      await c1.waitForClose(3000);
-
-      await c1Reconnect.publish(
-        `meshcore/client/${allowedA}/uplink`,
-        JSON.stringify({ origin_id: allowedA, tag: 'reconnected', channel: '#coredrive' }),
+      clients.push(c4);
+      await c4.publish(
+        `meshcore/client/${key4.publicKeyHex.toLowerCase()}/packets`,
+        JSON.stringify({ origin_id: key4.publicKeyHex, raw: 'CCDD', gps: { lat: 1, lon: 1 } }),
         { qos: 1 }
       );
 
-      // Disconnecting c1Reconnect frees the per-IP slot so allowedB (shorthand PUBKEY:pass:5:2) can now connect
-      c1Reconnect.close();
-      await c1Reconnect.waitForClose(3000);
-      const c2 = await connectMqttWsClient(`ws://127.0.0.1:${port}`, allowedB, allowedB, 'passB');
-      clients.push(c2);
+      await waitForCondition(() => sub.received.length >= 3);
+      await new Promise((r) => setTimeout(r, 200));
+      assert.strictEqual(sub.received.length, 3);
+      assert.strictEqual(
+        sub.received.some((m) => m.topic.includes(key4.publicKeyHex.toLowerCase())),
+        false,
+        'Spoofed proxy headers must not bypass per-IP rate limit when TRUSTED_PROXIES is unset'
+      );
     } finally {
       for (const c of clients) c.close();
       proc.kill();
@@ -1068,7 +1031,8 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
 
     const peerKeyA = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
     const peerKeyB = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
-    const role5Key = 'd6'.repeat(32);
+    const driverKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const lowerDriverKey = driverKey.publicKeyHex.toLowerCase();
 
     const procs: ChildProcess[] = [];
     const clients: MqttWsClient[] = [];
@@ -1082,21 +1046,26 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       });
       const a1 = await spawnBroker('A1', portA1, 'a1.local', tempDir, {
         ENABLE_CLIENT_TOPICS: 'true',
-        SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Key}`,
         PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
         PEER_1: `ws://127.0.0.1:${portB1}|b1.local`,
       });
       procs.push(b1.proc, a1.proc);
 
       const subB1 = await connectMqttWsClient(`ws://127.0.0.1:${portB1}`, 'sub_b1', 'viewer', 'viewerpass123');
-      const cdA1 = await connectMqttWsClient(`ws://127.0.0.1:${portA1}`, role5Key, 'coredrive', 'cdpass123');
+      const jwtA1 = await createPeerJwt(driverKey, 'a1.local', 3600);
+      const cdA1 = await connectMqttWsClient(
+        `ws://127.0.0.1:${portA1}`,
+        `drv_${lowerDriverKey.slice(0, 8)}`,
+        `v1_${driverKey.publicKeyHex}`,
+        jwtA1
+      );
       clients.push(subB1, cdA1);
       await subB1.subscribe('meshcore/#');
       await waitForCondition(() => a1.logs().includes('Connected to peer'));
 
       await cdA1.publish(
-        `meshcore/client/${role5Key}/packets`,
-        JSON.stringify({ origin_id: role5Key, raw: 'AABBCC', gps: { lat: 10, lon: 20 } }),
+        `meshcore/client/${lowerDriverKey}/packets`,
+        JSON.stringify({ origin_id: lowerDriverKey, raw: 'AABBCC', gps: { lat: 10, lon: 20 } }),
         { qos: 1 }
       );
       await new Promise((r) => setTimeout(r, 250));
@@ -1116,28 +1085,33 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       const a2 = await spawnBroker('A2', portA2, 'a2.local', tempDir, {
         ENABLE_CLIENT_TOPICS: 'true',
         PEER_FORWARD_CLIENT_TOPICS: 'true',
-        SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Key}`,
         PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
         PEER_1: `ws://127.0.0.1:${portB2}|b2.local`,
       });
       procs.push(b2.proc, a2.proc);
 
       const subB2 = await connectMqttWsClient(`ws://127.0.0.1:${portB2}`, 'sub_b2', 'viewer', 'viewerpass123');
-      const cdA2 = await connectMqttWsClient(`ws://127.0.0.1:${portA2}`, role5Key, 'coredrive', 'cdpass123');
+      const jwtA2 = await createPeerJwt(driverKey, 'a2.local', 3600);
+      const cdA2 = await connectMqttWsClient(
+        `ws://127.0.0.1:${portA2}`,
+        `drv_${lowerDriverKey.slice(0, 8)}`,
+        `v1_${driverKey.publicKeyHex}`,
+        jwtA2
+      );
       clients.push(subB2, cdA2);
       await subB2.subscribe('meshcore/#');
       await waitForCondition(() => a2.logs().includes('Connected to peer'));
 
       await cdA2.publish(
-        `meshcore/client/${role5Key}/packets`,
-        JSON.stringify({ origin_id: role5Key, raw: 'AABBCCDD', gps: { lat: 10, lon: 20 } }),
+        `meshcore/client/${lowerDriverKey}/packets`,
+        JSON.stringify({ origin_id: lowerDriverKey, raw: 'AABBCCDD', gps: { lat: 10, lon: 20 } }),
         { qos: 1 }
       );
       await waitForCondition(() =>
-        subB2.received.some((m) => m.topic === `meshcore/client/${role5Key}/packets`)
+        subB2.received.some((m) => m.topic === `meshcore/client/${lowerDriverKey}/packets`)
       );
       assert.strictEqual(
-        subB2.received.filter((m) => m.topic === `meshcore/client/${role5Key}/packets`).length,
+        subB2.received.filter((m) => m.topic === `meshcore/client/${lowerDriverKey}/packets`).length,
         1
       );
     } finally {
@@ -1159,7 +1133,6 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
     const peerKeyB = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
     const jwtDriver = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
     const unapprovedObserver = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
-    const role5Key = 'e7'.repeat(32);
 
     const procs: ChildProcess[] = [];
     const clients: MqttWsClient[] = [];
@@ -1176,7 +1149,6 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
         ALLOWED_REGIONS: 'DFW',
         ENABLE_CLIENT_TOPICS: 'true',
         PEER_FORWARD_CLIENT_TOPICS: 'true',
-        SUBSCRIBER_4: `coredrive:cdpass123:5:2:${role5Key}`,
         PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
         PEER_1: `ws://127.0.0.1:${portB}|regb.local`,
       });
@@ -1189,8 +1161,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       await subB.subscribe('meshcore/#');
       await waitForCondition(() => a.logs().includes('Connected to peer'));
 
-      // 1. Role 5 and JWT client/* publishes succeed locally on RegA and forward to RegB despite ALLOWED_REGIONS=DFW
-      const role5Client = await connectMqttWsClient(`ws://127.0.0.1:${portA}`, role5Key, 'coredrive', 'cdpass123');
+      // 1. JWT client/* publish succeeds locally on RegA and forwards to RegB despite ALLOWED_REGIONS=DFW
       const driverJwt = await createPeerJwt(jwtDriver, 'rega.local', 3600);
       const jwtClient = await connectMqttWsClient(
         `ws://127.0.0.1:${portA}`,
@@ -1198,13 +1169,8 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
         `v1_${jwtDriver.publicKeyHex}`,
         driverJwt
       );
-      clients.push(role5Client, jwtClient);
+      clients.push(jwtClient);
 
-      await role5Client.publish(
-        `meshcore/client/${role5Key}/packets`,
-        JSON.stringify({ origin_id: role5Key, raw: 'AABB1122', gps: { lat: 32.77, lon: -96.79 } }),
-        { qos: 1 }
-      );
       await jwtClient.publish(
         `meshcore/client/${jwtDriver.publicKeyHex}/packets`,
         JSON.stringify({ origin_id: jwtDriver.publicKeyHex, raw: 'CCDD3344', gps: { lat: 32.78, lon: -96.8 } }),
@@ -1213,9 +1179,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
 
       const lowerJwtKey = jwtDriver.publicKeyHex.toLowerCase();
       await waitForCondition(() =>
-        subA.received.some((m) => m.topic === `meshcore/client/${role5Key}/packets`) &&
         subA.received.some((m) => m.topic === `meshcore/client/${lowerJwtKey}/packets`) &&
-        subB.received.some((m) => m.topic === `meshcore/client/${role5Key}/packets`) &&
         subB.received.some((m) => m.topic === `meshcore/client/${lowerJwtKey}/packets`)
       );
 
@@ -1249,58 +1213,57 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
     }
   });
 
-  it('rejects unbound Role 5 accounts, blocks cross-identity clientId takeovers, and isolates per-device quotas', async () => {
+  it('blocks cross-identity clientId takeovers across subscribers and JWT publishers', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-takeover-'));
     const port = await getFreePort();
-    const keyA = 'a1'.repeat(32);
-    const keyB = 'b2'.repeat(32);
+    const keyA = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const keyB = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const lowerKeyA = keyA.publicKeyHex.toLowerCase();
+    const sharedClientId = 'shared_live_client_id';
 
-    const { proc, logs } = await spawnBroker('takeover', port, 'broker.local', tempDir, {
+    const { proc } = await spawnBroker('takeover', port, 'broker.local', tempDir, {
       ENABLE_CLIENT_TOPICS: 'true',
-      CLIENT_MAX_CONNECTIONS_PER_IP: '10',
-      SUBSCRIBER_4: 'shared_unbound:sharedpass:5:50',
-      SUBSCRIBER_5: `driverA:passA:5:1:${keyA}`,
-      SUBSCRIBER_6: `driverB:passB:5:1:${keyB}`,
     });
 
     const clients: MqttWsClient[] = [];
     try {
-      // Unbound Role 5 skipped at startup -> cannot log in
-      assert.ok(logs().includes('Skipping unbound Role 5 account "shared_unbound"'));
-      await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, keyA, 'shared_unbound', 'sharedpass'),
-        /CONNACK refused/
-      );
-
-      // Bound Role 5 cannot authenticate with a different clientId
-      await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, keyB, 'driverA', 'passA'),
-        /CONNACK refused/
-      );
-
-      // Connect driverA with clientId = keyA (hits driverA maxConnections=1)
-      const victim = await connectMqttWsClient(`ws://127.0.0.1:${port}`, keyA, 'driverA', 'passA');
       const sub = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'sub_takeover', 'viewer', 'viewerpass123');
-      clients.push(victim, sub);
+      const jwtA = await createPeerJwt(keyA, 'broker.local', 3600);
+      const victim = await connectMqttWsClient(
+        `ws://127.0.0.1:${port}`,
+        sharedClientId,
+        `v1_${keyA.publicKeyHex}`,
+        jwtA
+      );
+      clients.push(sub, victim);
       await sub.subscribe('meshcore/client/#');
 
-      // Another account (subscriber or another Role 5) trying to hijack keyA's clientId is rejected
+      // Subscriber trying to hijack keyA's active clientId is rejected
       await assert.rejects(
-        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, keyA, 'viewer', 'viewerpass123'),
+        () => connectMqttWsClient(`ws://127.0.0.1:${port}`, sharedClientId, 'viewer', 'viewerpass123'),
+        /CONNACK refused/
+      );
+
+      // Different JWT publisher trying to hijack keyA's active clientId is rejected
+      const jwtB = await createPeerJwt(keyB, 'broker.local', 3600);
+      await assert.rejects(
+        () =>
+          connectMqttWsClient(
+            `ws://127.0.0.1:${port}`,
+            sharedClientId,
+            `v1_${keyB.publicKeyHex}`,
+            jwtB
+          ),
         /CONNACK refused/
       );
 
       // Victim remains live and can publish
       await victim.publish(
-        `meshcore/client/${keyA}/uplink`,
-        JSON.stringify({ origin_id: keyA, tag: 'still-connected', channel: '#coredrive' }),
+        `meshcore/client/${lowerKeyA}/uplink`,
+        JSON.stringify({ origin_id: lowerKeyA, tag: 'still-connected', channel: '#coredrive' }),
         { qos: 1 }
       );
-      await waitForCondition(() => sub.received.some((m) => m.topic === `meshcore/client/${keyA}/uplink`));
-
-      // DriverA's exhausted quota (1/1) does not block driverB
-      const clientB = await connectMqttWsClient(`ws://127.0.0.1:${port}`, keyB, 'driverB', 'passB');
-      clients.push(clientB);
+      await waitForCondition(() => sub.received.some((m) => m.topic === `meshcore/client/${lowerKeyA}/uplink`));
     } finally {
       for (const c of clients) c.close();
       proc.kill();
@@ -1372,8 +1335,10 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
     const portB = await getFreePort();
     const peerKeyA = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
     const peerKeyB = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
-    const allowedDriver = 'c1'.repeat(32);
-    const blockedDriver = 'c2'.repeat(32);
+    const allowedKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const blockedKey = await derivePeerKeyPair(crypto.randomBytes(32).toString('hex'));
+    const allowedDriver = allowedKey.publicKeyHex.toLowerCase();
+    const blockedDriver = blockedKey.publicKeyHex.toLowerCase();
 
     const procs: ChildProcess[] = [];
     const clients: MqttWsClient[] = [];
@@ -1390,16 +1355,26 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       const a = await spawnBroker('PeerCtrlA', portA, 'a.local', tempDir, {
         ENABLE_CLIENT_TOPICS: 'true',
         PEER_FORWARD_CLIENT_TOPICS: 'true',
-        SUBSCRIBER_4: `drv1:p1:5:2:${allowedDriver}`,
-        SUBSCRIBER_5: `drv2:p2:5:2:${blockedDriver}`,
         PEER_PRIVATE_KEY: peerKeyA.privateKeyHex,
         PEER_1: `ws://127.0.0.1:${portB}|b.local`,
       });
       procs.push(b.proc, a.proc);
 
       const subB = await connectMqttWsClient(`ws://127.0.0.1:${portB}`, 'sub_pb', 'viewer', 'viewerpass123');
-      const d1 = await connectMqttWsClient(`ws://127.0.0.1:${portA}`, allowedDriver, 'drv1', 'p1');
-      const d2 = await connectMqttWsClient(`ws://127.0.0.1:${portA}`, blockedDriver, 'drv2', 'p2');
+      const jwt1 = await createPeerJwt(allowedKey, 'a.local', 3600);
+      const jwt2 = await createPeerJwt(blockedKey, 'a.local', 3600);
+      const d1 = await connectMqttWsClient(
+        `ws://127.0.0.1:${portA}`,
+        `drv_${allowedDriver.slice(0, 8)}`,
+        `v1_${allowedKey.publicKeyHex}`,
+        jwt1
+      );
+      const d2 = await connectMqttWsClient(
+        `ws://127.0.0.1:${portA}`,
+        `drv_${blockedDriver.slice(0, 8)}`,
+        `v1_${blockedKey.publicKeyHex}`,
+        jwt2
+      );
       clients.push(subB, d1, d2);
       await subB.subscribe('meshcore/#');
       await waitForCondition(() => a.logs().includes('Connected to peer'));
@@ -1447,13 +1422,9 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
   it('does not leak connection slots when a client drops mid-handshake before registration', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'meshcore-client-connleak-'));
     const port = await getFreePort();
-    const role5Key = 'f4'.repeat(32);
 
     const { proc } = await spawnBroker('connleak', port, 'broker.local', tempDir, {
-      ENABLE_CLIENT_TOPICS: 'true',
-      CLIENT_MAX_CONNECTIONS_DEFAULT: '1',
-      CLIENT_MAX_CONNECTIONS_PER_IP: '1',
-      SUBSCRIBER_4: `driver_leak:pass123:5:1:${role5Key}`,
+      SUBSCRIBER_4: 'sub_leak:pass123:2:1',
     });
 
     const clients: MqttWsClient[] = [];
@@ -1470,8 +1441,8 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
                 protocolVersion: 4,
                 clean: true,
                 keepalive: 30,
-                clientId: role5Key,
-                username: 'driver_leak',
+                clientId: `leak_probe_${i}`,
+                username: 'sub_leak',
                 password: Buffer.from('pass123', 'utf-8'),
               }),
               () => {
@@ -1487,7 +1458,7 @@ describe('Client Topics (CoreDrive): End-to-End Compiled Broker Tests', () => {
       await new Promise((r) => setTimeout(r, 150));
 
       // Slot must still be free (1/1 available) for a legitimate connection
-      const legit = await connectMqttWsClient(`ws://127.0.0.1:${port}`, role5Key, 'driver_leak', 'pass123');
+      const legit = await connectMqttWsClient(`ws://127.0.0.1:${port}`, 'sub_leak_legit', 'sub_leak', 'pass123');
       clients.push(legit);
     } finally {
       for (const c of clients) c.close();
