@@ -1,6 +1,8 @@
 import { config as dotenvConfig } from 'dotenv';
 import { getAirportInfo } from 'airport-utils';
 import { AbuseConfig } from './abuse-detector.js';
+import { ClientTopicConfig, parseAllowedClientPubkeys } from './client-topic.js';
+import { parseTrustedProxies } from './ip-utils.js';
 import { parseAllowedRegions } from './region-filter.js';
 
 // Load environment variables
@@ -20,6 +22,13 @@ function validateRequiredEnvVars(vars: string[]): void {
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 export const MAX_LWT_GRACE_MS = 30_000;
+
+function parseNonNegativeIntEnv(name: string, defaultValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultValue;
+}
 
 // Validate and load MQTT configuration
 export function loadMqttConfig() {
@@ -65,6 +74,24 @@ export function loadMqttConfig() {
       ? Math.min(parsedLwtGraceMs, MAX_LWT_GRACE_MS)
       : 1000;
 
+  const trustedProxies = parseTrustedProxies(process.env.TRUSTED_PROXIES);
+  if (trustedProxies) {
+    console.log(
+      `[CONFIG] Trusted proxies configured (${trustedProxies.count} entry/entries) — honoring proxy IP headers from trusted hops`
+    );
+  }
+
+  const publisherMaxConnectionsPerKey = parseNonNegativeIntEnv('PUBLISHER_MAX_CONNECTIONS_PER_KEY', 4);
+  const publisherMaxConnectionsPerIp = parseNonNegativeIntEnv('PUBLISHER_MAX_CONNECTIONS_PER_IP', 0);
+  const authMaxTokenAgeSeconds = parseNonNegativeIntEnv('AUTH_MAX_TOKEN_AGE_SECONDS', 0);
+
+  if (publisherMaxConnectionsPerIp > 0) {
+    console.log(`[CONFIG] Publisher per-IP session cap enabled (maxConnectionsPerIp=${publisherMaxConnectionsPerIp})`);
+  }
+  if (authMaxTokenAgeSeconds > 0) {
+    console.log(`[CONFIG] Publisher max JWT token age enabled (maxAgeSeconds=${authMaxTokenAgeSeconds})`);
+  }
+
   return {
     wsPort: parseInt(process.env.MQTT_WS_PORT!),
     tcpPort: parseInt(process.env.MQTT_TCP_PORT || '1883', 10),
@@ -77,6 +104,10 @@ export function loadMqttConfig() {
     lwtGraceMs,
     logLevel,
     allowedRegions,
+    trustedProxies,
+    publisherMaxConnectionsPerKey,
+    publisherMaxConnectionsPerIp,
+    authMaxTokenAgeSeconds,
   };
 }
 
@@ -151,6 +182,49 @@ export interface PeerConfig {
   maxQueueBytes?: number;
   queueTtlMs?: number;
   peerRateLimitPerSec?: number;
+  forwardClientTopics?: boolean;
+}
+
+function parsePositiveIntEnv(name: string, defaultValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
+}
+
+function parsePositiveFloatEnv(name: string, defaultValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  const parsed = parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
+}
+
+// Load optional CoreDrive / CoreScope client topic configuration (fail-closed by default)
+export function loadClientTopicConfig(): ClientTopicConfig {
+  const enabled = process.env.ENABLE_CLIENT_TOPICS === 'true';
+  const allowedPubkeys = parseAllowedClientPubkeys(process.env.CLIENT_ALLOWED_PUBKEYS);
+  const rateLimitBurst = parsePositiveIntEnv('CLIENT_RATE_LIMIT_BURST', 150);
+  const rateLimitPerSec = parsePositiveFloatEnv('CLIENT_RATE_LIMIT_PER_SEC', 5);
+  const allowLimitedSubscribers = process.env.CLIENT_ALLOW_LIMITED_SUBSCRIBERS === 'true';
+  const peerForwardEnabled = process.env.PEER_FORWARD_CLIENT_TOPICS === 'true';
+
+  if (enabled) {
+    console.log(
+      `[CONFIG] Client topics (meshcore/client/*) enabled ` +
+      `(burst=${rateLimitBurst}, rate=${rateLimitPerSec}/s, ` +
+      `allowLimited=${allowLimitedSubscribers}, peerForward=${peerForwardEnabled}` +
+      `${allowedPubkeys ? `, allowedPubkeys=${allowedPubkeys.size}` : ''})`
+    );
+  }
+
+  return {
+    enabled,
+    allowedPubkeys,
+    rateLimitBurst,
+    rateLimitPerSec,
+    allowLimitedSubscribers,
+    peerForwardEnabled,
+  };
 }
 
 // Parse a single PEER_N config string:
@@ -316,5 +390,6 @@ export function loadPeerConfig(): PeerConfig {
     maxQueueBytes: isNaN(maxQueueBytes) || maxQueueBytes <= 0 ? 8388608 : maxQueueBytes,
     queueTtlMs: isNaN(queueTtlMs) || queueTtlMs <= 0 ? 600000 : queueTtlMs,
     peerRateLimitPerSec: isNaN(peerRateLimitPerSec) || peerRateLimitPerSec <= 0 ? 500 : peerRateLimitPerSec,
+    forwardClientTopics: process.env.PEER_FORWARD_CLIENT_TOPICS === 'true',
   };
 }

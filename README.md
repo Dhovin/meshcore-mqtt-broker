@@ -137,13 +137,21 @@ const password = await createAuthToken(
     publicKey: publicKey,
     aud: 'mqtt.yourdomain.com', // Must match AUTH_EXPECTED_AUDIENCE if set
     iat: Math.floor(Date.now() / 1000),
-    // Optional: add expiration (automatically enforced by verifyAuthToken when present)
-    // exp: Math.floor(Date.now() / 1000) + 3600 // 1 hour
+    // Recommended: include exp (e.g., 3600s / 1 hour for dynamic clients, 86400s / 24h for peers)
+    exp: Math.floor(Date.now() / 1000) + 3600,
   },
   privateKey,
   publicKey
 );
 ```
+
+#### Token Lifetimes, Replay Behavior & Session Caps
+- **MQTT 3.1.1 Bearer Semantics**: Publisher JWTs are presented only on `CONNECT` (always terminate TLS via `wss://` or reverse proxy). Like any bearer token, a JWT can be replayed to open new connections until its `exp` passes. Note that existing open MQTT 3.1.1 sessions do **not** expire mid-connection—`exp` and `AUTH_MAX_TOKEN_AGE_SECONDS` are checked on `CONNECT` / reconnect.
+- **Recommended Token Lifetimes**:
+  - **1 hour (`3600s`)** for interactive/mobile clients (**CoreDrive RX**) and `meshcoretomqtt` observers that mint a fresh JWT on each `CONNECT` / reconnect.
+  - **24 hours (`86400s`, rotated every 12h)** for automated broker-to-broker peer interconnects (`PEER_1`, `PEER_2`, ...).
+  - **Optional Broker Enforcement (`AUTH_MAX_TOKEN_AGE_SECONDS`)**: Defaults to `0` (disabled) so clockless LoRa hardware tokens without `exp` and clients that do not yet re-sign on reconnect are not locked out. When set `> 0` (e.g., `3600` or `86400`), JWT publishers (excluding `AUTHORIZED_PEERS`) must include `exp`, satisfy `exp - iat <= max`, and be within `max` seconds of `iat` (with `300s` max future clock skew).
+- **Concurrent Session Caps**: `PUBLISHER_MAX_CONNECTIONS_PER_KEY` (default `4`) caps concurrent sessions per Ed25519 public key while allowing clean same-`clientId` replacement and brief handoff overlaps (set `0` to disable). Optional `PUBLISHER_MAX_CONNECTIONS_PER_IP` (default `0`, disabled) caps concurrent publisher sessions per client IP; configure `TRUSTED_PROXIES` accurately before enabling behind a reverse proxy so all proxied clients are not counted under the proxy's IP.
 
 ### 2. Subscriber Authentication (Dashboards, Analyzers & Bridges)
 
@@ -162,9 +170,9 @@ SUBSCRIBER_N=username:password:role:maxConnections
 | Role | Access Level | Topic Access | Publish Permissions | Payload Filtering |
 | :--- | :--- | :--- | :--- | :--- |
 | **Role 1 (`admin`)** | Admin | All topics including `meshcore/#`, `/internal` (PII & trust state), `/serial/*`, and `$SYS/#` | Can publish empty retained messages (`retain: true`, 0-byte payload) to delete retained messages, publish to `meshcore/{IATA}/{PUBLIC_KEY}/serial/commands`, and publish bridge connection state notifications to `$SYS/broker/connection/#` | None (unfiltered) |
-| **Role 2 (`full_access`)** | Full Access | All public `meshcore/#` topics; blocked from `/internal`, `/serial/*`, and `$SYS/#` | Can publish bridge connection state notifications to `$SYS/broker/connection/#` (e.g., Mosquitto bridges); otherwise subscribe-only | None (unfiltered) |
-| **Role 3 (`limited`)** | Limited *(Default)* | All public `meshcore/#` topics; blocked from `/internal`, `/serial/*`, and `$SYS/#` | None (subscribe-only) | Sensitive fields stripped: `SNR`, `RSSI`, `score` removed from `/packets`; `stats`, `model`, `firmware_version` removed from `/status` |
-| **Role 4 (`peer`)** | Inbound Peer Broker | None (publish-only) | Can publish validated observer telemetry (`packets`, `status`, `neighbors`, `raw`) on `meshcore/{IATA}/{PUBLIC_KEY}/{subtopic}` | N/A |
+| **Role 2 (`full_access`)** | Full Access | All public `meshcore/#` topics (including `meshcore/client/*`); blocked from `/internal`, `/serial/*`, and `$SYS/#` | Can publish bridge connection state notifications to `$SYS/broker/connection/#` (e.g., Mosquitto bridges); otherwise subscribe-only | None (unfiltered) |
+| **Role 3 (`limited`)** | Limited *(Default)* | All public observer `meshcore/{IATA}/#` topics; blocked from `meshcore/client/*` (unless `CLIENT_ALLOW_LIMITED_SUBSCRIBERS=true`), `/internal`, `/serial/*`, and `$SYS/#` | None (subscribe-only) | Sensitive fields stripped: `SNR`, `RSSI`, `score` removed from `/packets`; `stats`, `model`, `firmware_version` removed from `/status` |
+| **Role 4 (`peer`)** | Inbound Peer Broker | None (publish-only) | Can publish validated observer telemetry (`packets`, `status`, `neighbors`, `raw`) on `meshcore/{IATA}/{PUBLIC_KEY}/{subtopic}` (and `meshcore/client/*` when `PEER_FORWARD_CLIENT_TOPICS=true`) | N/A |
 
 ### 3. Multi-Peer Origin-Only Forwarding (Broker-to-Broker Interconnect)
 
@@ -237,6 +245,27 @@ Examples:
      - **Responses**: Publishers may publish to `meshcore/{IATA}/{PUBLIC_KEY}/serial/responses`. Unlike standard JSON subtopics, the payload must be a valid 3-part base64url-encoded JWT (`header.payload.signature`).
      - Both `/serial/*` subtopics are blocked from forwarding to non-admin subscribers (Roles 2 and 3).
 
+### 4. CoreDrive RX & CoreScope Client Topics (`meshcore/client/*`)
+
+When `ENABLE_CLIENT_TOPICS=true`, mobile MeshCore companions (such as **CoreDrive RX** feeding a **CoreScope** ingestor subscribed to `meshcore/#`) can publish to:
+
+```
+meshcore/client/{lowercase_64_hex_pubkey}/{subtopic}
+```
+
+Allowed subtopics: `packets`, `rf`, `regions`, `names`, `uplink`.
+
+#### Authentication & Token Lifetimes
+- **Ed25519 JWT (`v1_{UPPERCASE_PUBLIC_KEY}`)**: Clients authenticate exclusively with an Ed25519-signed MeshCore JWT token (no shared passwords or static client accounts). The topic's `{PUBLIC_KEY}` segment and optional payload `origin_id` are bound strictly to the authenticated JWT public key.
+- **Recommended Token Lifetime & Session Caps**: Clients should mint a fresh JWT on each `CONNECT`/reconnect with a `3600s` (1 hour) `exp` (sent over `wss://`). Brokers default to `PUBLISHER_MAX_CONNECTIONS_PER_KEY=4` concurrent sessions per key; operators whose clients consistently re-sign short-lived JWTs can also set `AUTH_MAX_TOKEN_AGE_SECONDS=3600` (or `86400`) to reject long-lived or `exp`-less tokens on `CONNECT`.
+
+#### Security, Privacy & Rate-Limiting Controls
+- **Fail-Closed**: Disabled unless `ENABLE_CLIENT_TOPICS=true`.
+- **Strict Schema Validation & Non-Retained**: Enforces an 8 KiB client payload cap (`MAX_CLIENT_PAYLOAD_BYTES`), strips `retain: true`, and enforces strict per-subtopic field allowlists (`packets`, `rf`, `regions`, `names`, `uplink`, nested `gps`, and `uplink.echoes[]`) before forwarding to CoreScope.
+- **Abuse Mute & Peer-Inbound Parity**: Honors `AbuseDetector` mutes (`shouldSilencePacket`) on `meshcore/client/*` so muted observers cannot bypass mutes, and applies `CLIENT_ALLOWED_PUBKEYS`, mute checks, and `ClientRateLimiter` to peer-forwarded client topics when `PEER_FORWARD_CLIENT_TOPICS=true`.
+- **Burst-Tolerant, Saturation-Safe Rate Limiting**: Uses a dedicated per-pubkey and per-IP token bucket (`CLIENT_RATE_LIMIT_BURST=150`, `CLIENT_RATE_LIMIT_PER_SEC=5`) that checks IP limits first, never evicts actively depleted buckets, and soft-drops excess without triggering 4-hour observer mutes or reconnect storms during offline IndexedDB queue drains.
+- **GPS Privacy & Region Isolation**: Blocked from Role 3 (`limited`) subscribers by default (`CLIENT_ALLOW_LIMITED_SUBSCRIBERS=false`), kept local-only by default (`PEER_FORWARD_CLIENT_TOPICS=false`), and never pollutes `$SYS/broker/regions` or `ALLOWED_REGIONS`.
+
 ---
 
 ## `$SYS/broker/#` Telemetry (MQTT Explorer & Admin Monitoring)
@@ -304,7 +333,7 @@ This hybrid layout is optimized for **MQTT Explorer**:
 | `$SYS/broker/traffic/rate/messages_per_sec_5m` | Number | Rolling 5-minute message rate (`msg/s`) |
 | `$SYS/broker/traffic/rate/bytes_per_sec_1m` | Number | Rolling 1-minute throughput (`bytes/s`) |
 | `$SYS/broker/traffic/rate/bytes_per_sec_5m` | Number | Rolling 5-minute throughput (`bytes/s`) |
-| `$SYS/broker/traffic/by_subtopic/*` | Number | Individual counters for `packets`, `status`, `serial_commands`, `serial_responses`, and `internal` |
+| `$SYS/broker/traffic/by_subtopic/*` | Number | Individual counters for `packets`, `status`, `serial_commands`, `serial_responses`, `internal`, and `client_{packets,rf,regions,names,uplink}` |
 | `$SYS/broker/traffic/stale_status_filtered` | Number | Out-of-order `/status` (LWT race) messages blocked |
 | `$SYS/broker/traffic/duplicates_filtered` | Number | Cross-path duplicate packets filtered across peer/dual-connected paths |
 | `$SYS/broker/traffic/peer_rate_limited` | Number | Inbound peer packets dropped due to exceeding `PEER_RATE_LIMIT_PER_SEC` |
@@ -331,7 +360,7 @@ This hybrid layout is optimized for **MQTT Explorer**:
 - Tracks failed or unauthenticated connection attempts by client IP across the **HTTP**, **WebSocket**, and **TCP MQTT** servers.
 - **Threshold**: `10` failed/unauthenticated connections within a `60`-second window blocks the IP for `300` seconds (5 minutes).
 - **Memory Bounds**: Capped at `10,000` IP records with a 5-minute background cleanup timer and prioritized eviction (expired records first, then oldest unblocked records; active blocks are never evicted).
-- **Proxy Header Support**: On HTTP/WebSocket connections, `getClientIP` inspects `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` before falling back to socket remote address (ideal behind Cloudflare Tunnels or reverse proxies).
+- **Trusted Proxy Header Support (`TRUSTED_PROXIES`)**: By default (`TRUSTED_PROXIES` empty), `getClientIP` ignores `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` and uses the direct TCP socket peer IP (fail-closed against header spoofing). When `TRUSTED_PROXIES` is set to comma-separated proxy IPs/CIDRs (e.g., Cloudflare Tunnel or reverse proxy subnets), forwarded headers are honored only from matching proxy hops (`X-Forwarded-For` walked right-to-left).
 
 ### 2. Publisher Abuse Detector (`AbuseDetector`)
 Tracks per-publisher behavioral metrics in memory and persists state to a SQLite database (`ABUSE_PERSISTENCE_PATH`):
@@ -368,6 +397,10 @@ cp .env.example .env
 | `MQTT_WS_PORT` | **Yes** | `8883` | Port for the HTTP / WebSocket MQTT listener |
 | `MQTT_HOST` | **Yes** | `0.0.0.0` | Host interface to bind listeners |
 | `AUTH_EXPECTED_AUDIENCE` | **Yes** *(can be empty)* | `""` | Expected `aud` claim in publisher JWT tokens (leave empty to skip audience check) |
+| `AUTH_MAX_TOKEN_AGE_SECONDS` | No | `0` | Optional max publisher JWT age & TTL (`exp - iat` and `now - iat`) in seconds (`0` = disabled; when `> 0`, requires `exp` on non-peer publishers) |
+| `PUBLISHER_MAX_CONNECTIONS_PER_KEY` | No | `4` | Max concurrent active sessions allowed per Ed25519 publisher public key (`0` = unlimited; same-`clientId` takeovers replace displaced slots) |
+| `PUBLISHER_MAX_CONNECTIONS_PER_IP` | No | `0` | Optional max concurrent JWT publisher sessions per client IP (`0` = disabled; requires accurate `TRUSTED_PROXIES` behind proxies) |
+| `TRUSTED_PROXIES` | No | `""` | Comma-separated proxy IPs/CIDRs trusted to supply `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` (empty = ignore headers, fail-closed) |
 | `ENABLE_TCP_MQTT` | No | `false` | Set to `true` to enable the plain TCP MQTT listener |
 | `MQTT_TCP_PORT` | No | `1883` | Port for the optional plain TCP MQTT listener |
 | `HTTP_REDIRECT_URL` | No | `""` | Optional URL to redirect (`302`) non-WebSocket HTTP requests (except `/health` & `/healthz`) |
@@ -383,6 +416,12 @@ cp .env.example .env
 | :--- | :---: | :--- | :--- |
 | `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` | **Yes** | `2` | Default max concurrent connections per subscriber username |
 | `SUBSCRIBER_1`, `SUBSCRIBER_2`, ... | No | — | Sequential accounts in format `username:password:role:maxConnections` (`role`: `1`=Admin, `2`=Full, `3`=Limited, `4`=Peer) |
+| `ENABLE_CLIENT_TOPICS` | No | `false` | Enable `meshcore/client/{PUBLIC_KEY}/{packets,rf,regions,names,uplink}` ingestion for CoreDrive RX / CoreScope |
+| `CLIENT_ALLOWED_PUBKEYS` | No | `""` | Optional comma-separated 64-hex companion public keys permitted to publish to `meshcore/client/*` |
+| `CLIENT_RATE_LIMIT_BURST` | No | `150` | Burst capacity per companion pubkey (`3x` per IP) for offline queue drains |
+| `CLIENT_RATE_LIMIT_PER_SEC` | No | `5` | Sustained message refill rate per companion pubkey (`3x` per IP) |
+| `CLIENT_ALLOW_LIMITED_SUBSCRIBERS` | No | `false` | Allow Role 3 (`limited`) subscribers to receive `meshcore/client/*` mobile GPS telemetry |
+| `PEER_FORWARD_CLIENT_TOPICS` | No | `false` | Forward `meshcore/client/*` topics across outbound/inbound peer broker interconnects |
 | `PEER_PRIVATE_KEY` | No | `""` | Optional 64-char or 128-char hex Ed25519 private key for outbound peer JWT signing (auto-generated on startup in `/data/peer-identity.json` and exposed in the startup banner + `$SYS/broker/public_key` if omitted) |
 | `AUTHORIZED_PEERS` | No | `""` | Comma-separated 64-char hex Ed25519 public keys of inbound peer brokers authorized to publish |
 | `PEER_1`, `PEER_2`, ... | No | — | Outbound peer targets (with or without explicit port; supports `\|` or `:` delimiters): `ws(s)://host[:port]\|targetAudience` (Ed25519 JWT) or `ws(s)://host[:port]\|username\|password` (Role 4) |

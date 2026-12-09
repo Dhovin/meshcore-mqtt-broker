@@ -31,6 +31,7 @@ export interface InboundPeerRecord {
     status: number;
     neighbors: number;
     raw: number;
+    client: number;
   };
   duplicatesFiltered: number;
   rateLimited: number;
@@ -88,6 +89,8 @@ export class SysMetricsCollector {
   private staleStatusFiltered = 0;
   private duplicatesFiltered = 0;
   private peerRateLimited = 0;
+  private clientRateLimited = 0;
+  private clientPayloadRejected = 0;
 
   // Inbound peer tracking
   private inboundPeerPacketsReceived = 0;
@@ -106,6 +109,11 @@ export class SysMetricsCollector {
     serial_commands: 0,
     serial_responses: 0,
     internal: 0,
+    client_packets: 0,
+    client_rf: 0,
+    client_regions: 0,
+    client_names: 0,
+    client_uplink: 0,
     other: 0,
   };
 
@@ -221,6 +229,20 @@ export class SysMetricsCollector {
   }
 
   /**
+   * Record a dropped inbound client publish due to rate limiting
+   */
+  public recordClientRateLimited(): void {
+    this.clientRateLimited++;
+  }
+
+  /**
+   * Record a dropped inbound client publish due to payload schema rejection
+   */
+  public recordClientPayloadRejected(): void {
+    this.clientPayloadRejected++;
+  }
+
+  /**
    * Record an inbound peer packet dropped due to PEER_RATE_LIMIT_PER_SEC
    */
   public recordPeerRateLimited(client?: any): void {
@@ -246,6 +268,7 @@ export class SysMetricsCollector {
     else if (subtopic === 'status') rec.bySubtopic.status++;
     else if (subtopic === 'neighbors') rec.bySubtopic.neighbors++;
     else if (subtopic === 'raw') rec.bySubtopic.raw++;
+    else if (subtopic === 'client') rec.bySubtopic.client++;
   }
 
   /**
@@ -298,7 +321,7 @@ export class SysMetricsCollector {
         lastSeenAt: Date.now(),
         packetsReceived: 0,
         bytesReceived: 0,
-        bySubtopic: { packets: 0, status: 0, neighbors: 0, raw: 0 },
+        bySubtopic: { packets: 0, status: 0, neighbors: 0, raw: 0, client: 0 },
         duplicatesFiltered: 0,
         rateLimited: 0,
         invalidDropped: 0,
@@ -346,7 +369,14 @@ export class SysMetricsCollector {
     this.totalBytesReceived += payloadLength;
 
     // Classify subtopic without allocating arrays
-    if (topic.endsWith('/packets')) {
+    if (topic.startsWith('meshcore/client/')) {
+      if (topic.endsWith('/packets')) this.subtopicCounts.client_packets++;
+      else if (topic.endsWith('/rf')) this.subtopicCounts.client_rf++;
+      else if (topic.endsWith('/regions')) this.subtopicCounts.client_regions++;
+      else if (topic.endsWith('/names')) this.subtopicCounts.client_names++;
+      else if (topic.endsWith('/uplink')) this.subtopicCounts.client_uplink++;
+      else this.subtopicCounts.other++;
+    } else if (topic.endsWith('/packets')) {
       this.subtopicCounts.packets++;
     } else if (topic.endsWith('/status')) {
       this.subtopicCounts.status++;
@@ -638,6 +668,8 @@ export class SysMetricsCollector {
       timestamp: nowMs,
       authFailures: this.authFailures,
       unauthorizedPublishes: this.unauthorizedPublishes,
+      clientRateLimited: this.clientRateLimited,
+      clientPayloadRejected: this.clientPayloadRejected,
       rateLimiter: rateLimiterStats,
       regionFilter: {
         enabled: this.allowedRegions !== null,
@@ -911,6 +943,11 @@ export class SysMetricsCollector {
     this.publishRetained('$SYS/broker/traffic/by_subtopic/serial_commands', String(this.subtopicCounts.serial_commands));
     this.publishRetained('$SYS/broker/traffic/by_subtopic/serial_responses', String(this.subtopicCounts.serial_responses));
     this.publishRetained('$SYS/broker/traffic/by_subtopic/internal', String(this.subtopicCounts.internal));
+    this.publishRetained('$SYS/broker/traffic/by_subtopic/client_packets', String(this.subtopicCounts.client_packets));
+    this.publishRetained('$SYS/broker/traffic/by_subtopic/client_rf', String(this.subtopicCounts.client_rf));
+    this.publishRetained('$SYS/broker/traffic/by_subtopic/client_regions', String(this.subtopicCounts.client_regions));
+    this.publishRetained('$SYS/broker/traffic/by_subtopic/client_names', String(this.subtopicCounts.client_names));
+    this.publishRetained('$SYS/broker/traffic/by_subtopic/client_uplink', String(this.subtopicCounts.client_uplink));
     this.publishRetained('$SYS/broker/traffic/stale_status_filtered', String(this.staleStatusFiltered));
     this.publishRetained('$SYS/broker/traffic/duplicates_filtered', String(this.duplicatesFiltered));
     this.publishRetained('$SYS/broker/traffic/peer_rate_limited', String(this.peerRateLimited));
@@ -919,6 +956,8 @@ export class SysMetricsCollector {
     this.publishRetained('$SYS/broker/security', JSON.stringify(securityJson));
     this.publishRetained('$SYS/broker/security/auth_failures', String(this.authFailures));
     this.publishRetained('$SYS/broker/security/unauthorized_publishes', String(this.unauthorizedPublishes));
+    this.publishRetained('$SYS/broker/security/client_rate_limited', String(this.clientRateLimited));
+    this.publishRetained('$SYS/broker/security/client_payload_rejected', String(this.clientPayloadRejected));
     this.publishRetained('$SYS/broker/security/rate_limiter', JSON.stringify(rateLimiterStats));
     this.publishRetained('$SYS/broker/security/rate_limiter/blocked_ips_count', String(rateLimiterStats.blockedIPCount));
     this.publishRetained('$SYS/broker/security/rate_limiter/tracked_ips_count', String(rateLimiterStats.trackedIPCount));
